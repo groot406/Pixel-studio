@@ -31,6 +31,20 @@ FRAME f3 200 FROM f0
 END
 `;
 
+/** A valid native project whose pose cannot fit on a single PXA line. */
+export function longPoseProject() {
+  const p = decodeAIProject(sparklePxa);
+  const ids = Array.from({ length: 48 }, (_, i) => 'b'.repeat(90) + i);
+  p.animations[0].frames[0].cels[1].source.ops = ids.map(id => ({
+    type: 'use', id, partId: 'star', transform: 'N', x: 0, y: 0,
+  }));
+  p.bones = ids.map((id, i) => ({
+    id, layerId: 'effects', instanceId: id, parent: i ? ids[0] : null, ...(i ? { anchor: { x: 1, y: 1 } } : {}),
+  }));
+  p.poses = [{ id: 'hidden', name: 'Hidden', bones: Object.fromEntries(ids.map(id => [id, 0])) }];
+  return validateProject(p);
+}
+
 /** Deliberately authored decomposition of the original key, preserving exact pixels. */
 export async function keyPrototype() {
   const original = decodeAIProject(await readFile(new URL('../../public/samples/key.pxa', import.meta.url), 'utf8'));

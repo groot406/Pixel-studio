@@ -69,12 +69,27 @@ export function formatSummary(s) {
   return lines.join('\n');
 }
 
-/** Encode as PXA 2 text, optionally only one animation. */
-export function projectToPxa(project, { animation } = {}) {
-  const p = validateProject(project);
-  if (animation === undefined || animation === null || animation === '') return encodeAIProject(p, { version: 2 });
-  const only = findAnimation(p, animation);
-  return encodeAIProject({ ...p, animations: [only] }, { version: 2 });
+/**
+ * Read-only view for export and previews. Animation extracts keep the entire part library. Frame extracts
+ * keep only parts used by that frame, including hidden instances. The codec normalizes the remaining rig.
+ */
+export function focusProject(project, animation, frame) {
+  const allFrames = frame == null || frame === '';
+  if (allFrames && (animation == null || animation === '')) return project;
+  const anim = findAnimation(project, animation);
+  if (allFrames) return { ...project, animations: [anim] };
+  const current = findFrame(anim, frame);
+  const parts = new Set();
+  for (const cel of current.cels || []) for (const op of cel.source?.ops || []) if (op.type === 'use') parts.add(op.partId);
+  return {
+    ...project, animations: [{ ...anim, frames: [current] }],
+    ...(project.parts ? { parts: project.parts.filter(part => parts.has(part.id)) } : {}),
+  };
+}
+
+/** Encode just the requested scope. The PXA 2 writer validates the source without re-rendering every frame. */
+export function projectToPxa(project, { animation, frame } = {}) {
+  return encodeAIProject(focusProject(project, animation, frame), { version: 2 });
 }
 
 function decodeError(text) {

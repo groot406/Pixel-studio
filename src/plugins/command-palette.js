@@ -10,7 +10,7 @@ const extraSources = [];
 /** Let editor modules add commands (e.g. workspace views); `source()` returns palette items. */
 export function registerCommandSource(source) { extraSources.push(source); }
 const SOURCES = [
-  ['.header-actions button, .project-tabs-bar > button', 'App'],
+  ['.header-actions button:not(#find-command, #ai-tools), .project-tabs-bar > button', 'App'],
   ['[data-tool]', 'Tool'],
   ['.effects-section .object-action-list:not([aria-label="Plugin effects and commands"]) .object-action', 'Effect'],
   ['.animate-section .object-action, [data-panel="animate"] .object-action', 'Animate'],

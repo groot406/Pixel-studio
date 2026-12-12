@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { decodePng } from '../local/png-decode.mjs';
+import { decodeAIProject } from '../src/formats/pxa.js';
 
 const WORK = fileURLToPath(new URL(`./.work-mcp-${process.pid}/`, import.meta.url));
 const MCP = fileURLToPath(new URL('../local/mcp.mjs', import.meta.url));
@@ -82,6 +83,65 @@ test('create, render, write and export projects inside the workspace', async t =
   const exported = await call('export', { path: 'dot.pxa', format: 'gif', out: 'dot.gif' });
   assert.ok(!exported.isError, exported.content[0].text);
   assert.equal((await readFile(`${root}/dot.gif`)).subarray(0, 6).toString(), 'GIF89a');
+});
+
+test('read_project extracts standalone frames by index or ID without losing artwork or replacing the source', async t => {
+  const { rpc, call, root } = await startMcp(t);
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  const { tools } = (await rpc('tools/list')).result;
+  const tool = tools.find(t => t.name === 'read_project');
+  assert.deepEqual(tool.inputSchema.properties.frame.type, ['string', 'integer']);
+  assert.equal(tool.annotations.readOnlyHint, true);
+  const source = `PXA 2
+SIZE 8 8
+NAME "Hero"
+PAL #000000 #ffffff
+LAYER body "Body" 1 0
+LAYER face "Face" 1 0
+PART head 2 2
+RECT 0 0 2 2 1
+ENDPART
+PART hat 1 1
+SPAN 0 0 0
+ENDPART
+PART unused 1 1
+ENDPART
+ANIM idle "Idle" 5
+FRAME first 200 CLEAR
+CEL face
+USE hero head 1 1
+ANIM walk "Walk cycle" 10
+ORDER face body
+FRAME step1 90 FROM first
+FRAME step2 110 FROM step1 KEY
+FRAMEORDER body face
+CEL face
+AT hero 2 1
+USE cap hat 2 0
+INSTANCE cap "Hat" 0 1
+END
+`;
+  const path = 'hero.pxa';
+  await writeFile(`${root}/${path}`, source);
+  const read = async filters => {
+    const r = await call('read_project', { path, ...filters });
+    assert.ok(!r.isError, r.content[0].text);
+    return decodeAIProject(r.content[0].text);
+  };
+  const full = decodeAIProject(source), walk = full.animations[1];
+  assert.deepEqual(await read({}), full);
+  assert.deepEqual(await read({ animation: 'walk' }), { ...full, animations: [walk] });
+  const expected = { ...full, parts: full.parts.slice(0, 2), animations: [{ ...walk, frames: [walk.frames[1]] }] };
+  assert.deepEqual(await read({ animation: 'walk cycle', frame: 1 }), expected);
+  assert.deepEqual(await read({ animation: 1, frame: 'step2' }), expected);
+  assert.deepEqual((await read({ frame: 0 })).animations, [full.animations[0]]);
+  assert.deepEqual((await read({ animation: 1, frame: 0 })).parts.map(p => p.id), ['head']);
+  for (const frame of ['missing', -1, 2]) {
+    const bad = await call('read_project', { path, animation: 'walk', frame });
+    assert.equal(bad.isError, true);
+    assert.match(bad.content[0].text, /No frame/);
+  }
+  assert.equal(await readFile(`${root}/${path}`, 'utf8'), source);
 });
 
 test('paths outside the workspace root are rejected', async t => {

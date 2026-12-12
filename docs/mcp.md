@@ -61,7 +61,7 @@ traversal and symlinks leading outside it are rejected.
 
 ## Tools
 
-Arguments marked * are required. Frames and animations accept an id, a name or a zero-based index.
+Arguments marked * are required. Frames and animations accept an ID or a zero-based index. Animations also accept a name.
 
 | Tool | Arguments | Result |
 |------|-----------|--------|
@@ -69,7 +69,7 @@ Arguments marked * are required. Frames and animations accept an id, a name or a
 | `list_palette_presets` | – | Built-in palettes (PICO-8, Sweetie 16, Endesga 32, Game Boy…) |
 | `create_project` | `path`*, `name`, `width`, `height`, `palette` (preset id or hex list), `animation`, `frames`, `fps`, `overwrite` | New blank project; returns its PXA 2 text |
 | `project_info` | `path`* | Size, palette, layers, parts, animations, bones, poses (JSON) |
-| `read_project` | `path`*, `animation` | The project as PXA 2 text (optionally one animation) |
+| `read_project` | `path`*, `animation`, `frame` | PXA 2 for the whole project, one animation or one frame |
 | `validate_pxa` | `pxa`* | Errors with line, message, offending source and a hint — or a summary with warnings |
 | `write_project` | `path`*, `pxa`*, `overwrite`, `preview`, `previewAnimation` | Validates, then saves (`.pxa` verbatim, `.pxs`/`.pixel.json` converted) and returns a preview strip; nothing is written on errors |
 | `render_png` | `path`*, `animation`, `frame`, `strip`, `scale`, `background` (`checker`/`transparent`/`#rrggbb`), `out` | Inline PNG image (and optional file) |
@@ -97,6 +97,15 @@ agent can correct itself. Arguments are checked against each tool's JSON Schema.
 `pixel_guide` → `create_project` / `read_project` → edit PXA → `write_project` (fix reported lines) → `render_png`
 and look at the image → iterate → `export`. The `pixel-studio` skill spells this out together with pixel-art rules
 (limited palettes, outlines, silhouettes, clean lines) and animation timing.
+
+For large files, use `project_info` to find animations and then request just the artwork you need.
+`read_project({"path":"hero.pxa","animation":"walk","frame":3})` returns the fourth frame of Walk as a
+standalone PXA 2 document, including the parts referenced by hidden objects. A frame without an animation
+uses the first animation. An animation without a frame keeps every frame in that animation and the full part library.
+Omit both filters for the whole project.
+
+**Save extracts to a new path** such as `hero-walk-04.pxa`. Use `overwrite: false` to protect existing files.
+`write_project` replaces the entire file, so merge any changes into the complete project before updating the original.
 
 ## Live editor bridge
 

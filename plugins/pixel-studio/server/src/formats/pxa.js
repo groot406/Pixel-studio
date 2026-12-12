@@ -44,7 +44,7 @@ A period (.) is transparent and erases an old pixel. Optionally repeat one symbo
 
 Preserve hidden layers, deliberate blank frames, names, palette order, visibility, locks, FPS, and durations unless asked to change them. Internal IDs are regenerated.
 
-Limits: dimensions 1–256; 1–64 colors; 1–${MAX_LAYERS} layers; 1–100 animations; 1–256 frames per animation, 1,024 total; 4,194,304 stored pixels across all layers and frames. FPS is 1–60, including decimals. Durations are whole milliseconds from 1–60,000. Use decimal numbers without leading zeros. Project names allow 120 characters; layer and animation names allow 80. Text is limited to 4 MiB of UTF-8.`;
+Limits: dimensions 1–${MAX_SIZE}; 1–64 colors; 1–${MAX_LAYERS} layers; 1–100 animations; 1–256 frames per animation, 1,024 total; 4,194,304 stored pixels across all layers and frames. FPS is 1–60, including decimals. Durations are whole milliseconds from 1–60,000. Use decimal numbers without leading zeros. Project names allow 120 characters; layer and animation names allow 80. Text is limited to 4 MiB of UTF-8 and ${MAX_LINE_CHARACTERS} characters per line.`;
 
 function problem(message, lineNumber) {
   throw new Error(lineNumber === undefined ? message : `Line ${lineNumber}: ${message}`);
@@ -91,7 +91,13 @@ function frameBody(project, frame, previous, dx = 0, dy = 0) {
       let last = project.width - 1;
       while (last > first && unchanged(last)) last -= 1;
       if (!selected) { lines.push(`CEL ${layerIndex}`); selected = true; }
-      lines.push(`SPAN ${y} ${first} ${pixelRun(pixels, row + first, row + last)}`);
+      // The widest uncompressed row fits the pixel limit but not the command prefix.
+      while (first <= last) {
+        const prefix = `SPAN ${y} ${first} `;
+        const end = Math.min(last, first + MAX_LINE_CHARACTERS - prefix.length - 1);
+        lines.push(prefix + pixelRun(pixels, row + first, row + end));
+        first = end + 1;
+      }
     }
   });
   return lines;

@@ -8,7 +8,8 @@ import {
   KIND_LABELS, nextKind, findKey, easeDurations, evenDurations, scaleDurations, snapDuration, formatHold, totalDuration,
   moveFrames, reverseFrames, pingPongFrames, playbackRange, nextPlaybackIndex,
 } from '../domain/timing.js';
-import { compositeFrame, makeLayeredFrame } from '../domain/project.js';
+import { makeLayeredFrame } from '../domain/project.js';
+import { frameThumbnail } from './thumbnails.js';
 import { toggleOnionSettings } from './onion.js';
 
 const VIEW_KEY = 'pixel-studio.timeline-view.v1', PX_PER_MS = 0.5, MIN_BAR = 34, DRAG_START = 6;
@@ -34,25 +35,125 @@ function syncSelection() {
   if (loopIds && !loopIds.every(id => ids.has(id))) loopIds = null;
 }
 
-function cardHTML(frame, index) {
-  const current = frame.id === st().frameId, picked = sel.has(frame.id), kind = frame.kind;
-  const label = `Frame ${index + 1}${kind ? ` · ${KIND_LABELS[kind]}` : ''} · ${frame.duration} ms`;
-  return `<button class="frame-card${current ? ' selected' : ''}${picked && sel.size > 1 ? ' picked' : ''}${kind ? ` kind-${kind}` : ''}" data-frame="${d.escapeHTML(frame.id)}" data-index="${index}" style="--bar:${barWidth(frame.duration)}px" aria-label="${label}" aria-pressed="${current}" title="${label}${sel.size > 1 ? '' : ' · Shift/Ctrl-click to select several · right-click for more'}"><canvas width="32" height="32"></canvas><span class="frame-number">${String(index + 1).padStart(2, '0')}</span><span class="frame-duration-label">${frame.duration} ms</span>${kind ? `<span class="frame-kind" aria-hidden="true"></span>` : ''}<span class="frame-marker"></span>${view === 'timing' ? '<span class="frame-resize" aria-hidden="true"></span>' : ''}</button>`;
+function frameLabel(frame, index) {
+  return `Frame ${index + 1}${frame.kind ? ` · ${KIND_LABELS[frame.kind]}` : ''} · ${frame.duration} ms`;
 }
-function rulerHTML(list) {
-  const range = loopIds && playbackRange(list, loopIds);
-  return list.map((f, i) => `<span class="ruler-cell${f.id === st().frameId ? ' current' : ''}${sel.has(f.id) && sel.size > 1 ? ' picked' : ''}${range && i >= range.start && i <= range.end ? ' looped' : ''}${f.kind ? ` kind-${f.kind}` : ''}" data-index="${i}" style="flex-grow:${f.duration}" title="Frame ${i + 1}${f.kind ? ` · ${KIND_LABELS[f.kind]}` : ''} · ${f.duration} ms"><i></i></span>`).join('');
+
+function cardHTML(frame, index) {
+  const label = frameLabel(frame, index);
+  return `<button class="frame-card${frame.kind ? ` kind-${frame.kind}` : ''}" data-frame="${d.escapeHTML(frame.id)}" data-index="${index}" style="--bar:${barWidth(frame.duration)}px" aria-label="${label}" aria-pressed="false" title="${label} · Shift/Ctrl-click to select several · right-click for more"><canvas width="32" height="32"></canvas><span class="frame-number">${String(index + 1).padStart(2, '0')}</span><span class="frame-duration-label">${frame.duration} ms</span>${frame.kind ? '<span class="frame-kind" aria-hidden="true"></span>' : ''}<span class="frame-marker"></span>${view === 'timing' ? '<span class="frame-resize" aria-hidden="true"></span>' : ''}</button>`;
+}
+
+function miniHTML(frame, index) {
+  return `<button type="button" class="frame-mini${frame.kind ? ` kind-${frame.kind}` : ''}" data-index="${index}" aria-label="Frame ${index + 1}" aria-pressed="false" title="${frameLabel(frame, index)}"><canvas width="24" height="24"></canvas></button>`;
+}
+
+/** Keep all buttons for native scrolling, keyboard focus and dragging, but paint only the visible strip and a small margin. */
+function thumbnailStrip(root, size) {
+  const visible = new Set();
+  let painted = new WeakSet();
+  function paint(card) {
+    // A stroke may be cancelled without replacing the project. Never cache its temporary pixel buffer.
+    if (painted.has(card) || st().drawing) return;
+    const project = st().project;
+    const { pixels, width, height } = frameThumbnail(project, frames()[Number(card.dataset.index)], size);
+    d.paintSprite(card.querySelector('canvas'), pixels, project.palette, true, width, height);
+    painted.add(card);
+  }
+  const observer = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting || target.parentElement !== root) visible.delete(target);
+      else { visible.add(target); paint(target); }
+    }
+  }, { root, rootMargin: '0px 96px' });
+  return {
+    rebuild(html) {
+      observer.disconnect();
+      visible.clear();
+      root.innerHTML = html;
+      for (const card of root.children) observer.observe(card);
+    },
+    refresh(changed) {
+      if (changed) painted = new WeakSet();
+      visible.forEach(paint);
+    },
+  };
+}
+
+let cards, minis, layoutKey, selectionKey, paintedProject, playhead;
+
+/** The two affected items are the only buttons that change during a playback tick. */
+function setPlayhead(index) {
+  if (playhead === index) return;
+  for (const id of ['frame-list', 'frame-mini-strip', 'frame-ruler']) {
+    const cells = d.$(id).children, ruler = id === 'frame-ruler', marker = ruler ? 'current' : 'selected';
+    cells[playhead]?.classList.remove(marker);
+    cells[index].classList.add(marker);
+    if (!ruler) {
+      cells[playhead]?.setAttribute('aria-pressed', 'false');
+      cells[index].setAttribute('aria-pressed', 'true');
+      if (!st().canvasPlaying && document.activeElement === cells[playhead]) cells[index].focus({ preventScroll: true });
+    }
+  }
+  playhead = index;
+  const position = d.$('frame-position');
+  if (document.activeElement !== position) position.value = index + 1;
+  d.$('frame-mini-position').textContent = `${index + 1} / ${frames().length}`;
+}
+
+export function renderCanvasPlaybackPosition() {
+  setPlayhead(st().previewIndex % frames().length);
+}
+
+function revealPlayhead() {
+  const id = d.$('workbench').classList.contains('timeline-collapsed') ? 'frame-mini-strip' : 'frame-list';
+  const strip = d.$(id), card = strip.children[playhead];
+  if (!card || !strip.clientWidth) return;
+  const start = card.offsetLeft - 2, end = card.offsetLeft + card.offsetWidth + 2;
+  if (start < strip.scrollLeft || end - start > strip.clientWidth) strip.scrollLeft = start;
+  else if (end > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = end - strip.clientWidth;
+}
+
+function renderStrips(list) {
+  const container = d.$('frame-list'), ruler = d.$('frame-ruler');
+  const previous = playhead;
+  const layout = JSON.stringify([view, list.map(f => [f.id, f.duration, f.kind])]);
+  if (layoutKey !== layout) {
+    container.classList.toggle('timing', view === 'timing');
+    cards.rebuild(list.map(cardHTML).join(''));
+    minis.rebuild(list.map(miniHTML).join(''));
+    ruler.style.setProperty('--frames', list.length);
+    ruler.innerHTML = list.map((f, i) => `<span class="ruler-cell${f.kind ? ` kind-${f.kind}` : ''}" data-index="${i}" style="flex-grow:${f.duration}" title="${frameLabel(f, i)}"><i></i></span>`).join('');
+    d.$('frame-count').textContent = d.$('frame-total').textContent = d.$('frame-position').max = list.length;
+    layoutKey = layout;
+    playhead = selectionKey = null;
+  }
+  // Every committed change creates a fresh project, even when the frame IDs and timing are unchanged.
+  cards.refresh(paintedProject !== st().project);
+  minis.refresh(paintedProject !== st().project);
+  paintedProject = st().project;
+  const selection = JSON.stringify([sel.size > 1 ? [...sel] : null, loopIds]);
+  if (selection !== selectionKey) {
+    const range = loopIds && playbackRange(list, loopIds);
+    list.forEach((f, i) => {
+      const picked = sel.size > 1 && sel.has(f.id);
+      container.children[i].classList.toggle('picked', picked);
+      ruler.children[i].classList.toggle('picked', picked);
+      ruler.children[i].classList.toggle('looped', Boolean(range && i >= range.start && i <= range.end));
+    });
+    selectionKey = selection;
+  }
+  const index = st().canvasPlaying ? st().previewIndex % list.length : list.findIndex(f => f.id === st().frameId);
+  setPlayhead(index);
+  if (index !== previous) requestAnimationFrame(revealPlayhead);
+  d.$('timeline-prev-frame').disabled = d.$('timeline-next-frame').disabled = list.length < 2 || Boolean(st().inPlaceEdit);
 }
 
 /** Render the frame cards, the key-pose ruler and the timing summary (called from renderTimeline). */
 export function renderFrameCards() {
   syncSelection();
   const list = frames(), animation = d.currentAnimation(), total = totalDuration(list.map(f => f.duration));
-  const container = d.$('frame-list');
-  container.classList.toggle('timing', view === 'timing');
-  container.innerHTML = list.map(cardHTML).join('');
-  container.querySelectorAll('[data-frame]').forEach((card, index) => d.paintSprite(card.querySelector('canvas'), compositeFrame(st().project, list[index]), st().project.palette, true));
-  d.$('frame-ruler').innerHTML = rulerHTML(list);
+  renderStrips(list);
   d.$('frame-ruler').title = `${plural(list.length, 'frame')} · ${seconds(total)} · ${animation.fps} fps${loopIds ? ' · preview loops the highlighted range' : ''}`;
   d.$('timeline-total').textContent = `${seconds(total)} · ${animation.fps} fps`;
   d.$('timeline-total').title = `Total time ${total} ms; the average frame shows ${Math.round(total / list.length)} ms (${(list.length * 1000 / total).toFixed(1)} drawings per second)`;
@@ -134,6 +235,15 @@ export function jumpToKey(direction) {
 }
 /** Keyboard shortcuts owned by the timeline; returns true when handled. */
 export function timelineKey(event, key) {
+  if (key === 'g' && event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    if (d.$('workbench').classList.contains('timeline-hidden')) { d.toast('Open the frames timeline from View to jump to a frame.'); return true; }
+    if (d.$('workbench').classList.contains('timeline-collapsed')) d.$('toggle-timeline').click();
+    d.$('frame-position').focus({ preventScroll: true });
+    d.$('frame-position').scrollIntoView({ block: 'nearest' });
+    d.$('frame-position').select();
+    return true;
+  }
   if (event.altKey && (key === 'arrowleft' || key === 'arrowright')) { event.preventDefault(); jumpToKey(key === 'arrowleft' ? -1 : 1); return true; }
   if (key === 'm' && !event.altKey) { event.preventDefault(); frameAction('cycle-kind'); return true; }
   if (key === 'o' && event.shiftKey) { event.preventDefault(); toggleOnionSettings(); return true; }
@@ -274,6 +384,8 @@ function endDrag(event, cancel = false) {
   const list = d.$('frame-list');
   if (list.hasPointerCapture?.(done.pointerId)) list.releasePointerCapture(done.pointerId);
   list.classList.remove('reordering'); list.querySelector('.frame-drop')?.remove();
+  // Discard the temporary widths, labels and drag classes even if cancelled or dropped in the same position.
+  if (done.kind !== 'pending') layoutKey = null;
   if (done.kind === 'resize') {
     suppressUntil = performance.now() + 400;
     if (cancel || done.values?.every((v, i) => v === done.starts[i])) { d.renderAll(); return; }
@@ -287,9 +399,42 @@ function endDrag(event, cancel = false) {
   }
 }
 
+/** A key held over the timeline must never reach canvas deletion, even after the focused card is removed. */
+function deleteFramesFromKeyboard(event) {
+  if (event.key !== 'Delete' && event.key !== 'Backspace') return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!event.repeat && frameAction('delete')) event.currentTarget.querySelector('.selected')?.focus({ preventScroll: true });
+}
+
 export function initTimeline(deps) {
   d = deps;
-  const list = d.$('frame-list');
+  const list = d.$('frame-list'), strip = d.$('frame-mini-strip'), position = d.$('frame-position');
+  cards = thumbnailStrip(list, 64);
+  minis = thumbnailStrip(strip, 24);
+  for (const root of [list, strip]) root.addEventListener('keydown', deleteFramesFromKeyboard);
+  strip.addEventListener('click', event => {
+    const mini = event.target.closest('.frame-mini');
+    if (mini) d.selectFrameAt(Number(mini.dataset.index));
+  });
+  // Switching workspace views can also collapse or restore the timeline without a toggle click.
+  const resize = new ResizeObserver(revealPlayhead);
+  resize.observe(list);
+  resize.observe(strip);
+  position.addEventListener('change', () => {
+    if (!position.validity.valid) { position.value = playhead + 1; return; }
+    const index = position.valueAsNumber - 1;
+    if (index !== playhead) d.selectFrameAt(index);
+    else revealPlayhead();
+  });
+  position.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') position.value = playhead + 1;
+    else if (!position.reportValidity()) return;
+    position.blur();
+  });
   list.addEventListener('pointerdown', onPointerDown);
   list.addEventListener('pointermove', onPointerMove);
   list.addEventListener('pointerup', event => endDrag(event));
@@ -309,8 +454,7 @@ export function initTimeline(deps) {
   });
   list.addEventListener('keydown', event => {
     if (drag && event.key === 'Escape') { event.preventDefault(); endDrag(null, true); return; }
-    if ((event.key === 'Delete' || event.key === 'Backspace') && event.target.closest('.frame-card')) { event.preventDefault(); frameAction('delete'); }
-    else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { const r = event.target.getBoundingClientRect(); event.preventDefault(); openMenu(r.left, r.bottom); }
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { const r = event.target.getBoundingClientRect(); event.preventDefault(); openMenu(r.left, r.bottom); }
   });
   window.addEventListener('keydown', event => { if (drag && drag.kind !== 'pending' && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); endDrag(null, true); } }, true);
   d.$('frame-ruler').addEventListener('click', event => { const cell = event.target.closest('[data-index]'); if (cell) d.selectFrameAt(Number(cell.dataset.index)); });
@@ -320,7 +464,7 @@ export function initTimeline(deps) {
     view = button.dataset.view;
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* not remembered */ }
     renderFrameCards();
-    d.$('frame-list').querySelector('.selected')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    revealPlayhead();
   });
   d.$('timing-menu').onclick = () => { const r = d.$('timing-menu').getBoundingClientRect(); openMenu(r.left, r.bottom + 4, true); };
   d.$('loop-badge').onclick = () => frameAction('loop', null);

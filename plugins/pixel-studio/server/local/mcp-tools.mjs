@@ -112,10 +112,17 @@ function toolTable() {
     },
     read_project: {
       title: 'Read project as PXA',
-      description: 'Read a project file (.pxa, .pxs or .pixel.json) and return it as PXA 2 text you can edit. Pass animation to get only that animation (smaller; write_project then replaces the file with only that animation, so merge carefully).',
-      inputSchema: { type: 'object', required: ['path'], additionalProperties: false, properties: { path: path('Project file.'), animation: animationArg } },
+      description: 'Read a .pxa, .pxs or .pixel.json project as PXA 2. Omit both filters for the full file. Pass animation for one animation with its part library, or frame for one frame and referenced parts. Save partial extracts to a new path because write_project replaces the complete file.',
+      inputSchema: {
+        type: 'object', required: ['path'], additionalProperties: false,
+        properties: {
+          path: path('Project file.'),
+          animation: { ...animationArg, description: 'Animation id, name or 0-based index. Defaults to all animations, or the first animation when requesting one frame.' },
+          frame: { ...frameArg, description: 'Frame id or 0-based index within the animation. Omit for all frames.' },
+        },
+      },
       annotations: { readOnlyHint: true },
-      run: async (a, ctx) => [text(projectToPxa((await ctx.load(a.path)).project, { animation: a.animation }))],
+      run: async (a, ctx) => [text(projectToPxa((await ctx.load(a.path)).project, { animation: a.animation, frame: a.frame }))],
     },
     validate_pxa: {
       title: 'Validate PXA',

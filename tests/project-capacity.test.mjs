@@ -48,6 +48,7 @@ for (const version of [1, 2]) test(`PXA ${version} round trips 320 layers and co
   const a = p.animations[0], f = a.frames[0];
   a.layerOrder = p.layers.map(l => l.id).reverse();
   f.layerOrder = [...a.layerOrder.slice(1), a.layerOrder[0]];
+  if (version === 2) p.outline = { style: 'selective', corners: true, thickness: 3, separate: true, skip: a.layerOrder };
   const text = encodeAIProject(p, { version });
   if (version === 2) assert.ok(text.match(/^ORDER .+$/m)[0].length > 4096);
   const result = decodeAIProject(text);
@@ -55,6 +56,7 @@ for (const version of [1, 2]) test(`PXA ${version} round trips 320 layers and co
   assert.deepEqual(compositeFrame(result, result.animations[0].frames[0]), compositeFrame(p, f));
   assert.deepEqual(result.animations[0].frames[0].cels.map(c => c.pixels), f.cels.map(c => c.pixels));
   if (version === 2) {
+    assert.deepEqual(result.outline.skip, a.layerOrder);
     assert.deepEqual(result.animations[0].layerOrder, a.layerOrder);
     assert.deepEqual(result.animations[0].frames[0].layerOrder, f.layerOrder);
   }

@@ -4,24 +4,30 @@
  * undone together from its bubble.
  */
 import { runTurn } from '../features/assistant/agent.js';
+import { guardRequest } from '../features/assistant/context.js';
 import { localStatus, codexProvider, openaiProvider, OPENAI_DEFAULT_MODEL } from '../features/assistant/providers.js';
-import { renderPngBytes } from '../domain/project-ops.js';
+import { focusProject, renderPngBytes } from '../domain/project-ops.js';
 import { commandItems } from '../plugins/command-palette.js';
 import { keyFor, rememberKey, hasStoredKey } from './ai-image-dialog.js';
 
-let d, panel, busy = null, connection;
+let d, panel, busy = null, connection, connecting;
 const PREFS_KEY = 'pixel-studio.assistant';
 const chats = new Map();
 const prefs = Object.assign({ model: '', openaiModel: OPENAI_DEFAULT_MODEL, picture: true, open: false, x: null, y: null, w: 400, h: 600 }, readPrefs());
-const SUGGESTIONS = [
-  'What is in this project?',
-  'Rig this character so I can animate it',
-  'Add a walk cycle',
-  'Remove the baked outline and use a live outline',
-  'Give it a warmer palette',
-  'Draw a small treasure chest in a new tab',
-];
-const TOOL_LABELS = { read_pxa: 'Read the project', write_pxa: 'Edited the artwork', new_tab: 'Opened a new project', make_parts: 'Made parts & rig', animate: 'Animated', edit_animation: 'Changed an animation', outline: 'Outline', set_palette: 'Palette', palette_presets: 'Palette presets', select: 'Selected', run_command: 'Ran a command', undo: 'Undo', look: 'Looked at the artwork' };
+const TOOL_LABELS = { read_pxa: 'Read PXA', read_pixels: 'Inspected pixels', paint_pixels: 'Painted pixels', write_pxa: 'Edited the artwork', new_tab: 'Opened a new project', make_parts: 'Made parts & rig', animate: 'Animated', edit_animation: 'Changed an animation', outline: 'Outline', set_palette: 'Palette', palette_presets: 'Palette presets', select: 'Selected', run_command: 'Ran a command', undo: 'Undo', look: 'Looked at the artwork' };
+
+function suggestions() {
+  const { project, selection, objectSelection } = d.state;
+  const focus = selection ? 'selected pixels' : objectSelection ? 'selected object' : 'current frame';
+  return [
+    ['Review ' + focus, `What could I improve about the ${focus}? Suggest three changes without editing anything.`],
+    selection && d.canEditPixels() ? ['Shade selection', 'Add subtle shading to just the selected pixels on this layer and frame. Use my existing palette.']
+      : project.bones?.length ? ['Add a walk cycle', 'Create a walk cycle in a new animation using the current pose.']
+        : ['Set up a rig', 'Turn this character into movable parts and rig it for animation.'],
+    ['Warm up palette', 'Make the palette warmer across this project while keeping the contrast.'],
+    ['Draw a new sprite', 'Draw a small treasure chest in a new tab.'],
+  ];
+}
 
 function readPrefs() { try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch { return {}; } }
 function savePrefs() { try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* private mode */ } }
@@ -36,7 +42,8 @@ function bytesToDataUrl(bytes) {
 
 /** PNG data URL of a render, scaled down to fit 1024 px (the local service's preview limit). */
 async function render(options) {
-  const r = await renderPngBytes(d.state.project, options);
+  const project = focusProject(d.state.project, options.animation, options.strip ? undefined : options.frame ?? 0);
+  const r = await renderPngBytes(project, { ...options, frame: 0 });
   let url = bytesToDataUrl(r.png);
   if (r.width <= 1024 && r.height <= 1024 && r.png.length < 900_000) return url;
   const img = new Image();
@@ -54,13 +61,26 @@ async function render(options) {
 /** The editor seen through the agent's ctx interface. */
 function editorContext() {
   const s = d.state;
+  let versioned;
+  const beforeChange = () => {
+    if (versioned === s.documentId) return;
+    d.versionBefore?.('Before assistant');
+    versioned = s.documentId;
+  };
   return {
     project: () => s.project,
+    selection: () => s.selection,
+    revision: () => [s.documentId, s.documents.get(s.documentId)?.revision, !!s.drawing, !!s.inPlaceEdit, s.objectMulti?.items],
     view: () => {
       const o = s.objectSelection;
-      return { animationId: d.currentAnimation().id, frameId: d.currentFrame().id, layerId: d.currentLayer().id, tool: s.tool, color: s.color, ...(o ? { selectedObject: { layer: o.layerId, key: o.key } } : {}) };
+      return {
+        animationId: d.currentAnimation().id, frameId: d.currentFrame().id, layerId: d.currentLayer().id,
+        tool: s.tool, color: s.color, lockAlpha: s.lockAlpha,
+        ...(o ? { selectedObject: { layer: o.layerId, key: o.key } } : {}),
+      };
     },
     commit: project => {
+      beforeChange();
       const top = s.undo.at(-1);
       d.mutate(() => { s.project = project; });
       // Counted by the history top (not its length, which is capped) so "Undo these changes" stays exact.
@@ -89,17 +109,24 @@ function editorContext() {
     commands: () => commandItems().filter(c => c.key !== 'assistant-button'),
     runCommand: key => {
       const item = commandItems().find(c => c.key === key);
+      beforeChange();
       item.run();
       const modal = d.$('modal');
       return modal?.open ? `Opened the "${(modal.querySelector('h2')?.textContent || item.title).trim()}" dialog for the user; they finish it themselves.` : `Ran "${item.title}".`;
     },
-    undo: () => { d.undo(); if (busy?.reply.changes) { busy.reply.changes -= 1; busy.reply.top = s.undo.at(-1); } },
+    undo: () => { beforeChange(); d.undo(); if (busy?.reply.changes) { busy.reply.changes -= 1; busy.reply.top = s.undo.at(-1); } },
     render,
   };
 }
 
 async function connect(force = false) {
+  if (connecting) return connecting;
   if (connection && !force) return connection;
+  connecting = refreshConnection();
+  try { return await connecting; } finally { connecting = null; }
+}
+
+async function refreshConnection() {
   connection = { kind: 'checking' };
   renderHeader();
   const local = await localStatus();
@@ -147,8 +174,9 @@ function messageHTML(m, index) {
 function renderMessages({ scroll = true } = {}) {
   if (!panel || panel.hidden) return;
   const list = panel.querySelector('.assistant-messages'), items = chat(), focused = list.contains(document.activeElement);
-  list.innerHTML = items.length ? items.map(messageHTML).join('') : `<div class="assistant-empty"><p><strong>Ask me about this project, or tell me what to change.</strong> I can rig and animate characters, edit artwork, fix outlines, change palettes, run any editor command and draw new sprites. Every change is undoable.</p><div class="assistant-suggestions">${SUGGESTIONS.map(s => `<button type="button" class="assistant-chip" data-suggest="${esc(s)}">${esc(s)}</button>`).join('')}</div></div>`;
-  if (scroll) list.scrollTop = list.scrollHeight;
+  panel.dataset.document = d.state.documentId;
+  list.innerHTML = items.length ? items.map(messageHTML).join('') : `<div class="assistant-empty"><strong>What would you like to change?</strong><p>Choose a starting point or write your own request. You can undo edits in the chat.</p><div class="assistant-suggestions">${suggestions().map(([label, prompt]) => `<button type="button" class="assistant-chip" data-suggest="${esc(prompt)}">${esc(label)}</button>`).join('')}</div></div>`;
+  if (scroll) list.scrollTop = items.length ? list.scrollHeight : 0;
   if (focused) panel.querySelector('.assistant-composer textarea').focus({ preventScroll: true });
 }
 
@@ -191,7 +219,7 @@ function renderSettings() {
 function setBusy(on) {
   panel.querySelector('.assistant-send').hidden = on;
   panel.querySelector('.assistant-stop').hidden = !on;
-  panel.querySelector('textarea').placeholder = on ? 'Working… you can keep editing' : 'Ask or tell the assistant…';
+  panel.querySelector('textarea').placeholder = on ? 'Working…' : 'Ask about the artwork or describe an edit…';
 }
 
 // ---- conversation -----------------------------------------------------------------------------------------------
@@ -199,9 +227,12 @@ async function send(text) {
   text = text.trim();
   if (!text || busy) return;
   if (d.state.inPlaceEdit) { d.toast('Apply or cancel the canvas object edit first.'); return; }
-  await connect();
+  if (d.state.drawing) { d.toast('Finish the current stroke first.'); return; }
+  panel.querySelector('textarea').value = '';
   const items = chat();
-  const history = items.filter(m => !m.pending && !m.error).map(m => ({ role: m.role, text: m.role === 'user' ? m.text : `${m.text}${m.steps?.length ? ` [tools used: ${m.steps.map(s => `${s.tool}${s.ok ? '' : ' (failed)'}`).join(', ')}]` : ''}` }));
+  // Exclude the whole failed exchange so an abandoned edit cannot look like an unanswered request.
+  const history = items.filter((m, i) => !m.pending && !m.error && !(m.role === 'user' && items[i + 1]?.error))
+    .slice(-15).map(m => ({ role: m.role, text: m.role === 'user' ? m.text : `${m.text}${m.steps?.length ? ` [tools used: ${m.steps.map(s => `${s.tool}${s.ok ? '' : ' (failed)'}`).join(', ')}]` : ''}` }));
   history.push({ role: 'user', text });
   items.push({ role: 'user', text });
   const reply = { role: 'bot', text: '', steps: [], messages: [], pending: true, changes: 0 };
@@ -211,10 +242,15 @@ async function send(text) {
   busy = { controller, documentId: d.state.documentId, reply };
   setBusy(true);
   try {
-    const p = provider(), ctx = editorContext();
+    const ctx = editorContext(), check = guardRequest(ctx);
+    await connect();
+    check();
+    const p = provider();
     const initialImage = prefs.picture && p.supportsImages ? await render({ animation: ctx.view().animationId, frame: ctx.view().frameId, background: 'checker', scale: Math.max(1, Math.min(16, Math.floor(512 / Math.max(d.state.project.width, d.state.project.height)))) }).catch(() => null) : null;
-    const ask = (prompt, images, signal) => p.ask(prompt, images, signal, status => { reply.status = status; renderMessages(); });
-    d.versionBefore?.('Before assistant');
+    check();
+    const ask = (prompt, images, signal) => p.ask(prompt, images, signal, status => {
+      if (reply.status !== status) { reply.status = status; renderMessages(); }
+    });
     const result = await runTurn({
       ctx, ask, history, signal: controller.signal, initialImage,
       onEvent: event => {
@@ -273,6 +309,7 @@ function build() {
       <button type="button" class="icon-button" data-act="close" title="Close (Esc)" aria-label="Close assistant">${d.icon('close')}</button>
     </header>
     <div class="assistant-settings" hidden></div>
+    <div class="assistant-context"><span></span><strong></strong></div>
     <div class="assistant-messages" role="log" aria-live="polite"></div>
     <form class="assistant-composer">
       <textarea rows="2" maxlength="8000" placeholder="Ask or tell the assistant…" aria-label="Message to the assistant"></textarea>
@@ -281,7 +318,7 @@ function build() {
     </form>`;
   document.body.append(panel);
   const input = panel.querySelector('textarea');
-  panel.querySelector('form').onsubmit = event => { event.preventDefault(); const text = input.value; input.value = ''; send(text); };
+  panel.querySelector('form').onsubmit = event => { event.preventDefault(); send(input.value); };
   input.addEventListener('keydown', event => {
     event.stopPropagation();
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); panel.querySelector('form').requestSubmit(); }
@@ -299,7 +336,12 @@ function build() {
     if (act === 'clear' && !busy) { chat().length = 0; renderMessages(); }
     if (act === 'settings') { const box = panel.querySelector('.assistant-settings'); box.hidden = !box.hidden; if (!box.hidden) renderSettings(); }
     const chip = event.target.closest('[data-suggest]');
-    if (chip) send(chip.dataset.suggest);
+    if (chip) {
+      const current = input.value.trim();
+      const prefix = current && !suggestions().some(([, prompt]) => prompt === current) ? current + '\n' : '';
+      input.value = (prefix + chip.dataset.suggest).slice(0, input.maxLength);
+      input.focus();
+    }
     const undo = event.target.closest('[data-undo]');
     if (undo) undoReply(Number(undo.dataset.undo));
   });
@@ -328,17 +370,29 @@ export function toggle(open = panel?.hidden ?? true) {
   d.$('assistant-button')?.setAttribute('aria-pressed', String(open));
   if (open) {
     place();
-    renderMessages();
+    setBusy(Boolean(busy));
+    renderAssistant({ opening: true });
     connect();
     panel.querySelector('textarea').focus();
   }
 }
 
-/** Called after switching project tabs so the panel shows that tab's conversation. */
-export function renderAssistant() {
+/** Selection changes only update the context, keeping the chat scroll position and expanded steps intact. */
+export function renderAssistant({ opening = false } = {}) {
   if (!panel || panel.hidden) return;
-  if (!busy) setBusy(false);
-  renderMessages({ scroll: false });
+  const anim = d.currentAnimation(), layer = d.currentLayer(), { selection, objectSelection, documentId } = d.state;
+  const info = panel.querySelector('.assistant-context');
+  const caption = `${anim.name} · Frame ${anim.frames.indexOf(d.currentFrame()) + 1} of ${anim.frames.length}`;
+  const detail = selection ? (selection.mask ? `${selection.mask.length} px selected` : `${selection.rect.width} × ${selection.rect.height} selected`)
+    : objectSelection && objectSelection.key !== '@group' ? objectSelection.key : '';
+  const target = [layer.name, detail, layer.locked ? 'Locked' : !layer.visible ? 'Hidden' : ''].filter(Boolean).join(' · ');
+  const changed = info.firstElementChild.textContent !== caption || info.lastElementChild.textContent !== target;
+  if (changed) {
+    info.firstElementChild.textContent = caption;
+    info.lastElementChild.textContent = target;
+    info.title = `${caption} · ${target}`;
+  }
+  if (opening || panel.dataset.document !== documentId || (changed && !chat().length)) renderMessages({ scroll: opening });
 }
 
 /** deps: state, $, icon, escapeHTML, toast, mutate, undo, renderAll, normalizeSelection, replaceProject, versionBefore,

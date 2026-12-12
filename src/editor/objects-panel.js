@@ -1,5 +1,6 @@
 import { frameObjects, isEmptyNode, celObjects } from '../domain/objects.js';
-import { renderOperations, renderParts } from '../domain/artwork.js';
+import { renderParts } from '../domain/artwork.js';
+import { objectThumbnail, pixelThumbnail } from './thumbnails.js';
 import { compositionSelection } from '../domain/layer-composition.js';
 
 const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -20,19 +21,17 @@ function uses(project) {
   return partId=>seen.get(partId)?.size || 0;
 }
 
-let thumbs={key:'',rows:new Map()};
-/** Object row pixels, cached by the row's operations while the parts and palette stay the same. */
-function rowPixels(project,ops,images) {
-  const key=JSON.stringify([project.parts||[],project.palette]);
-  if(thumbs.key!==key)thumbs={key,rows:new Map()};
-  const rowKey=`${project.width}x${project.height}:${JSON.stringify(ops)}`;
-  let pixels=thumbs.rows.get(rowKey);
-  if(!pixels) {
-    pixels=renderOperations(ops,project.width,project.height,images());
-    if(thumbs.rows.size>=400)thumbs.rows.delete(thumbs.rows.keys().next().value);
-    thumbs.rows.set(rowKey,pixels);
-  }
-  return pixels;
+// Each validated frame has new cel identities. Cache the small preview, never a full canvas per row.
+const previews = new WeakMap();
+let visibleRows;
+function rowPreview(project, cel, item, images) {
+  let rows = previews.get(cel);
+  if (!rows) previews.set(cel, rows = new Map());
+  if (rows.has(item.key)) return rows.get(item.key);
+  const preview = item.group ? pixelThumbnail(project, cel.pixels, 48)
+    : objectThumbnail(project, cel, item.node, 48, item.node.instance ? images() : undefined);
+  rows.set(item.key, preview);
+  return preview;
 }
 export function renderObjectsPanel({project,animation,frame,selected,selection=[],scopeText,editingPart,collapsed,canPaste,onSelect,onAction,onDrop,paint}) {
   closeMenu();
@@ -45,6 +44,8 @@ export function renderObjectsPanel({project,animation,frame,selected,selection=[
   const canMerge=combineEditable && (!combinePlan.whole || combineLayers.length>1 || Boolean(frame.cels.find(c=>c.layerId===combineLayers[0].id).source));
   const useCount=uses(project);
   const list=document.getElementById('object-list'), rows=[];
+  const query = document.getElementById('object-search').value.trim().toLowerCase();
+  const matches = text => text.toLowerCase().includes(query);
   // Empty placeholder rows inside groups are noise; a lone empty ungrouped row stays (it is the paint target).
   const stacks=frameObjects(project,animation,frame).map(stack=>{
     const cel=frame.cels.find(c=>c.layerId===stack.layer.id);
@@ -64,22 +65,38 @@ export function renderObjectsPanel({project,animation,frame,selected,selection=[
     const outer=group || (!stack.grouped && stack.children.length===1);
     const index=rows.length; rows.push({layerId:layer.id,key,node,group,outer,locked});
     return `<div class="object-row${group?' object-group':''}${active?' selected':''}${!visible?' is-hidden':''}${!group && stack.grouped?' object-child':''}" data-object-row="${index}" draggable="${!locked}" title="Drag to reorder or move into a group · Shift/Ctrl-click to select several · right-click for more">
-      ${group?`<button class="object-collapse icon-button" aria-label="${collapsed.has(layer.id)?'Expand':'Collapse'} ${escape(name)} group" aria-expanded="${!collapsed.has(layer.id)}">${icon('chevron')}</button>`:'<span class="object-indent"></span>'}
+      ${group && !query?`<button class="object-collapse icon-button" aria-label="${collapsed.has(layer.id)?'Expand':'Collapse'} ${escape(name)} group" aria-expanded="${!collapsed.has(layer.id)}">${icon('chevron')}</button>`:'<span class="object-indent"></span>'}
       <button class="object-select" aria-pressed="${active}" aria-label="Select ${escape(name)} ${group?'group':'object'}"><canvas width="24" height="24" class="layer-thumb"></canvas><span class="object-copy"><span class="object-name">${escape(name)}</span><small>${kind}${locked?' · Locked':''}${!layer.visible && !group?' · Group hidden':''}</small></span></button>
       <button class="icon-button object-visibility" aria-label="${visible?'Hide':'Show'} ${escape(name)} ${group?'group':'object'}" aria-pressed="${visible}" ${!group && !instance && stack.grouped?'disabled':''}>${icon(visible?'eye':'eye-off')}</button>
       <button class="icon-button object-lock" aria-label="${locked?'Unlock':'Lock'} ${escape(name)} ${group?'group':'object'}" aria-pressed="${locked}" ${!group && stack.grouped && (layer.locked || !instance)?'disabled':''}>${icon(locked?'lock':'unlock')}</button></div>`;
   };
-  const scroll=list.scrollTop;
-  list.innerHTML=[...stacks].reverse().map(stack=>{
-    const head=stack.grouped?row(stack,null,true):'';
-    return head+(stack.grouped && collapsed.has(stack.layer.id)?'':[...stack.children].reverse().map(node=>row(stack,node)).join(''));
+  const scroll = list.dataset.query === query ? list.scrollTop : 0;
+  list.dataset.query = query;
+  list.innerHTML = [...stacks].reverse().map(stack => {
+    const showAll = !query || matches(stack.layer.name);
+    const children = showAll ? stack.children : stack.children.filter(node =>
+      matches([node.name, node.key, node.instance?.partId].join(' ')));
+    if (!showAll && !children.length) return '';
+    const head = stack.grouped ? row(stack, null, true) : '';
+    if (!query && stack.grouped && collapsed.has(stack.layer.id)) return head;
+    return head + [...children].reverse().map(node => row(stack, node)).join('');
   }).join('');
-  list.scrollTop=scroll;
+  document.getElementById('object-no-match').hidden = !query || rows.length > 0;
+  if (scroll) list.scrollTop = scroll;
+  visibleRows?.disconnect();
+  visibleRows = new IntersectionObserver((entries, observer) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      observer.unobserve(target);
+      const item = rows[Number(target.dataset.objectRow)];
+      const cel = frame.cels.find(c => c.layerId === item.layerId);
+      const { pixels, width, height } = rowPreview(project, cel, item, partImages);
+      paint(target.querySelector('canvas'), pixels, project.palette, item.group, width, height);
+    }
+  }, { rootMargin: '48px' });
   list.querySelectorAll('[data-object-row]').forEach(element=>{
-    const item=rows[Number(element.dataset.objectRow)], layer=project.layers.find(l=>l.id===item.layerId), cel=frame.cels.find(c=>c.layerId===item.layerId);
-    let pixels=cel.pixels;
-    if(!item.group && cel.source) pixels=rowPixels(project,item.node.type==='overrides'?cel.source.overrides:cel.source.ops.slice(item.node.start,item.node.end),partImages);
-    paint(element.querySelector('canvas'),pixels,project.palette,true);
+    const item=rows[Number(element.dataset.objectRow)];
+    visibleRows.observe(element);
     element.querySelector('.object-select').onclick=event=>onSelect(item,event.shiftKey || event.ctrlKey || event.metaKey);
     element.querySelector('.object-select').ondblclick=()=>{if(item.node?.instance)onAction('edit',item);};
     element.querySelector('.object-visibility').onclick=()=>onAction('visibility',item);
@@ -175,9 +192,8 @@ export function renderObjectsPanel({project,animation,frame,selected,selection=[
   document.getElementById('object-merge-selected').title=unavailable || (canMerge?'Merge only the selected objects or layers into one pixel layer':'Select another object or layer to merge with this pixel layer.');
   document.getElementById('object-select-all').disabled=editingPart;
   document.getElementById('object-selection-count').textContent=selection.length ? `${selection.length} selected` : '';
-  document.getElementById('object-selection-hint').textContent=many
-    ? `Drag on the canvas or use arrow keys to move all ${selection.length} objects in ${scopeText}. Shift-click rows to add or remove objects.`
-    : 'Shift-click rows to select several objects. Choose All frames above the canvas to move them across the animation.';
+  document.getElementById('object-selection-hint').textContent = many
+    ? `Move in ${scopeText}` : 'Shift-click to select more';
   document.getElementById('edit-shared-object').disabled=!item?.node?.instance || many;
   document.getElementById('object-isolated-edit').disabled=!item?.node?.instance || many;
   document.getElementById('object-independent').disabled=!item?.node?.instance || locked || many;

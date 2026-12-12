@@ -4,7 +4,14 @@ Pixel Studio is a local pixel-art and animation editor with objects, optional gr
 
 The **Objects** panel exposes part instances and pixel artwork, with optional groups. Existing layers open as groups; new projects start with ungrouped pixels. Reorder objects for the current animation (the default), or choose one frame. Select **Object (V)** to pick and drag a part on the canvas; double-click it to open the shared editor. Paint, erase and fill with local Undo/Redo, preview the result in any animation frame, then **Apply to all instances** as one project Undo step. Groups can be added or ungrouped, and instances can move between them. Hidden and locked objects retain their source artwork; shared editing checks every locked reference.
 
-Working with objects:
+## Large PXA projects
+
+- **Open** a project with **⌘/Ctrl O** or drop it on the canvas. Each file opens in a new tab. Blank frames keep their timing. To remove them, use **Import → Skip empty frames**.
+- Press **Shift+G**, enter a frame number and press **Enter**. In **Objects**, search for a layer, object or part, including items in collapsed groups. **Commands** (**⌘/Ctrl K**) finds tools by name.
+- **⌘/Ctrl S** downloads the entire project as PXA 2. In **Export → PXA project**, choose **Current animation** or **Current frame** for a smaller file or AI prompt. **View project text** generates the text on demand. A frame export includes only the parts that frame uses. Open a returned extract in a new tab to keep the original safe.
+- Choose **PXA 1** or **PXS raster** for a flattened copy. Keep a PXA 2 copy to retain editable parts and poses.
+
+## Working with objects
 
 - **Copy, cut, paste and duplicate** objects with Ctrl/⌘+C, X, V and D, the Objects toolbar, or the right-click menu. The object clipboard is shared between project tabs, so you can copy an object and paste it into another animation or another project. Shift+paste makes an independent copy of shared parts. **Copy to animation…** places a copy in another animation. Copying rigged parts copies their bones too: the copy gets its own bones (same joints, limits and rest pose, names suffixed " 2"), so posing it leaves the original alone; a part whose parent bone was not copied becomes the copy's root.
 - **Drag and drop** rows in the Objects panel to reorder objects, move an instance into a group, or drop it between rows to give it its own stack.
@@ -26,7 +33,7 @@ Working with objects:
 - **Workspace layout:** drag the edges of the toolbox, side panel and Frames panel to resize them (arrow keys work on a focused edge; double-click resets). The chevron on the Frames heading minimises it to one slim bar with small thumbnails and ‹ › to keep switching frames. ⇱ on a side-panel heading pops that section out as a floating window: drag its title bar to move it, drag any edge or corner to resize it (or Alt+arrow keys on the focused title bar); ⇲ docks it again. The layout is remembered in this browser.
 - **Canvas playback:** Previous / Play–Pause / Next in the Frames heading work in both expanded and minimised layouts. Play (or tap Space) animates the main canvas with the frame timings and preview loop range; pause or step to edit the displayed frame. Starting an edit pauses canvas playback.
 - **Live preview** keeps playing independently while you draw and has its own animation switcher (‹ select ›) right under the preview.
-- **New project** opens a blank canvas form, with a small strip of example projects underneath. It also greets first-time visitors, then offers a one-minute guided tour.
+- **New project** offers a blank canvas, file and image import, a prompt builder and examples. It also greets first-time visitors, then offers a one-minute guided tour.
 
 Native saves and PXA 2 retain object names, instance settings, groups and shared artwork. PXA 1/PXS are raster copies that bake object structure. Custom animation/frame orders use PXA `ORDER`/`FRAMEORDER` or versioned PXS payloads. Existing files still import with their original appearance and timing. Use the combined **Outline artwork** action for one outer silhouette; baked-in outlines inside existing parts stay editable in the shared editor's full-sprite context.
 
@@ -80,7 +87,9 @@ Tests bind temporary loopback ports and use a fake Codex process. They do not co
 
 ## Assistant (chat)
 
-Click **Assistant** (or press **⌘/Ctrl J**) to open a floating chat you can drag and resize. Ask about the open project ("which animations are there?") or tell it what to do: rig the sprite into parts and add a walk cycle, make a new animation, fix outlines with the live outline, swap the palette, run any editor command (the same ones as the command palette), or draw something new in a new tab. It works in steps. It reads the project, acts, looks at the rendered result and corrects itself, showing each step as it goes. Every change is a normal Undo step, and **Undo these changes** reverts a whole reply. A version is saved before each request. **Stop** cancels.
+Click **Assistant** or press **⌘/Ctrl J**. Pick a suggestion, edit the request and send it. For example, select a region with the wand and ask for shading on the current frame. The assistant can inspect a 64 × 64 area, request a single frame, and paint within a selection. Its pixel tool uses the current layer and frame, respects locked artwork and preserves shared parts. Other tools can still make project-wide changes such as replacing a palette or creating an animation.
+
+Large projects start with a summary and a focused pixel sample. The assistant checks that the target is still current before acting on a reply. Switching tabs, editing the artwork or changing the selection while waiting can require sending the request again. A version is saved before the first edit or editor command in a turn. **Undo these changes** reverts the reply's edits and **Stop** cancels generation.
 
 Pixel Studio Local uses your Codex / ChatGPT sign-in (pick the model in the panel settings). The hosted edition asks for an OpenAI API key, which stays in this browser and can optionally be remembered. Tick *Show the assistant the current frame* to send a picture with each message (on by default; needs an image-capable model).
 
@@ -96,7 +105,7 @@ codex login
 
 The model picker comes from the selected runtime's account-specific catalog. The current desktop runtime includes **GPT-6.1 Sol**, **GPT-6.1 Terra**, and **GPT-6 Astra**, alongside other available models. If you use the standalone CLI, keep it updated; GPT-6.1 Terra requires CLI 0.159.0 or newer. See the [official model documentation](https://learn.chatgpt.com/docs/models). After a runtime update, restart Pixel Studio and refresh the AI connection.
 
-Open **AI edit**, choose an **Action**, describe the change, and generate or paste a result:
+Use the arrow beside **Assistant** to open **Edit with AI**. Choose an **Action**, describe the change, then generate or paste a result.
 
 - **Edit artwork** uses scoped composition patches for PXA 2 projects and retains the original PXA 1 workflow for older projects.
 - **Edit parts / pixels (PXA 2)** changes specific instances, shapes, or pixels without returning the entire document. It also works on raster projects. Shared-part changes are checked against every reference, including hidden and locked layers.

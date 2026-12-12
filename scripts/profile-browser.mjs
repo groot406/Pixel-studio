@@ -2,6 +2,7 @@
  * Browser profile of the editor on stress projects. Needs a running server (`node local/start.mjs --port 4405`) and Playwright
  * installed somewhere outside the app (it has no runtime dependencies), e.g. `npm i playwright` in a scratch folder:
  *   PLAYWRIGHT_DIR=.pw-perf node scripts/profile-browser.mjs [--browser webkit|chromium] [--url http://127.0.0.1:4405/]
+ * Add --file path/to/project.pxa to measure three real file opens instead of the synthetic strokes.
  */
 import { createRequire } from 'node:module';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -67,10 +68,50 @@ async function finish(out) {
   return out;
 }
 
-const browser = await browserType.launch();
-const rows = [];
-await mkdir(scratch, { recursive: true });
-for (const [name, preset] of Object.entries(STRESS_PRESETS)) {
+/** Measure from the file input event to the first animation frame with the new document, then through autosave. */
+async function profileImports(browser, file) {
+  const page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+  try {
+    await page.goto(url.href);
+    await page.locator('.start-sample').first().click();
+    await page.waitForSelector('#save-status[data-state="saved"]');
+    const runs = [];
+    for (let run = 1; run <= 3; run++) {
+      await page.evaluate(() => {
+        const state = globalThis.pixelStudioPerf.state, previous = state.documentId;
+        const input = document.getElementById('data-file-input');
+        globalThis.importResult = null;
+        input.addEventListener('change', () => {
+          const start = performance.now();
+          let last = start, worstGapMs = 0, displayMs;
+          function measure() {
+            const now = performance.now(), modal = document.getElementById('modal');
+            worstGapMs = Math.max(worstGapMs, now - last);
+            last = now;
+            if (modal.open) { globalThis.importResult = { error: modal.innerText }; return; }
+            if (state.documentId !== previous) {
+              displayMs ??= now - start;
+              if (document.getElementById('save-status').dataset.state === 'saved') {
+                globalThis.importResult = { displayMs, worstGapMs, savedMs: now - start };
+                return;
+              }
+            }
+            requestAnimationFrame(measure);
+          }
+          requestAnimationFrame(measure);
+        }, { capture: true, once: true });
+      });
+      await page.setInputFiles('#data-file-input', file);
+      const result = await page.waitForFunction(() => globalThis.importResult, null, { timeout: 60000 });
+      const timings = await result.jsonValue();
+      if (timings.error) throw new Error(timings.error);
+      runs.push({ run, ...timings });
+    }
+    return runs;
+  } finally { await page.close(); }
+}
+
+async function profileStroke(browser, name, preset) {
   const file = resolve(scratch, `stress-${name}.json`);
   await writeFile(file, JSON.stringify(makeStressProject({ ...preset, name: `Stress ${name}` })));
   const page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
@@ -87,9 +128,20 @@ for (const [name, preset] of Object.entries(STRESS_PRESETS)) {
   await page.mouse.down();
   for (let i = 0; i < 120; i++) await page.mouse.move(...point(2 + i % (rect.width - 4), 2 + Math.floor(i / 4) % (rect.height - 4)));
   await page.mouse.up();
-  rows.push({ preset: name, ...(await page.evaluate(finish, out)), errors: errors.join(' | ').slice(0, 300) || 0 });
+  const stats = await page.evaluate(finish, out);
   await page.close();
+  return { preset: name, ...stats, errors: errors.join(' | ').slice(0, 300) || 0 };
 }
-await browser.close();
+
+const browser = await browserType.launch();
+const rows = [];
+try {
+  const file = arg('file');
+  if (file) rows.push(...await profileImports(browser, resolve(file)));
+  else {
+    await mkdir(scratch, { recursive: true });
+    for (const [name, preset] of Object.entries(STRESS_PRESETS)) rows.push(await profileStroke(browser, name, preset));
+  }
+} finally { await browser.close(); }
 if (process.argv.includes('--json')) process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
 else console.table(rows);

@@ -7,8 +7,8 @@ import { encodePixelProject, decodePixelProject } from '../src/formats/pxs.js';
 import { artwork } from './fixtures/project.mjs';
 import { readFile } from 'node:fs/promises';
 import { AI_FORMAT_GUIDE } from '../src/formats/pxa.js';
-import { PXA2_GUIDE } from '../src/formats/pxa-v2.js';
-import { sparklePxa, keyPrototype } from './fixtures/pxa-v2.mjs';
+import { PXA2_GUIDE, PXA2_ALPHABET, decodeRun, encodeRun } from '../src/formats/pxa-v2.js';
+import { sparklePxa, keyPrototype, longPoseProject } from './fixtures/pxa-v2.mjs';
 
 test('prototype key shares its body and sparkles with exact legacy artwork', async () => {
   const { original, project } = await keyPrototype();
@@ -85,6 +85,99 @@ test('raster decoding bounds repeated full-canvas shifts', () => {
   const text = 'PXA 2\nSIZE 256 256\nNAME "Shift budget"\nPAL #123456\nLAYER art "Art" 1 0\nANIM a "A" 8\nFRAME f 125 CLEAR\nCEL art RASTER\n';
   assert.throws(() => decodeAIProject(text + 'SHIFT 1 0\n'.repeat(513) + 'END'), /Raster decoding work budget/);
 });
+
+test('SPAN runs preserve every palette slot and reject malformed or overlong counts', () => {
+  const all = [-1, ...Array.from({ length: 64 }, (_, i) => i)];
+  assert.equal(encodeRun(all), '.' + PXA2_ALPHABET);
+  assert.deepEqual(decodeRun(encodeRun([...all, ...Array(1983).fill(63)])), [...all, ...Array(1983).fill(63)]);
+  assert.deepEqual(decodeRun('.{2}0{1}a@$'), [-1, -1, 0, 36, 62, 63]);
+  for (const bad of ['', '!', '0{}', '0{0}', '0{01}', '0{-2}', '0{1.5}', '0{1', '0{2}{2}', '0{2048}.', '0{999999999999999999999}']) {
+    assert.throws(() => decodeRun(bad), bad);
+  }
+});
+
+test('raster pan, clipped pixels and erasures round-trip independently across FROM chains', () => {
+  const text = `PXA 2
+SIZE 32 9
+NAME "Pan"
+PAL #111111 #aaaaaa
+LAYER art "Hidden" 0 1
+ANIM a "Pan" 12
+FRAME first 80 CLEAR
+CEL art RASTER
+SPAN 1 1 01010101010101010101010101
+SPAN 3 2 0{20}
+SPAN 2 3 1{28}
+FRAME next 90 FROM first
+CEL art RASTER
+SHIFT 6 3
+SPAN 9 5 .
+FRAME hold 80 FROM next
+FRAME back 80 FROM hold
+CEL art RASTER
+SHIFT -4 -2
+FRAME reset 80 FROM next
+CEL art CLEAR
+FRAME blank 100 FROM reset
+CEL art RASTER
+END`;
+  const project = decodeAIProject(text), encoded = encodeAIProject(project);
+  assert.match(encoded, /SHIFT 6 3\nSPAN 9 5 \./);
+  assert.match(encoded, /SHIFT -4 -2/);
+  assert.deepEqual(decodeAIProject(encoded), project);
+  const [first, next, hold, back, reset, blank] = project.animations[0].frames.map(f => f.cels[0]);
+  assert.equal(first.pixels[2 * 32 + 3], 0);
+  assert.equal(next.pixels[5 * 32 + 9], -1);
+  assert.equal(back.pixels[4 * 32 + 28], -1);
+  hold.pixels.fill(-1);
+  assert.equal(next.pixels[4 * 32 + 7], 0);
+  assert.deepEqual(reset.source, { ops: [], overrides: [] });
+  assert.equal(blank.source, undefined);
+});
+
+test('clearing one raster cel keeps a detailed lower layer without replaying it', () => {
+  const project = decodeAIProject(sparklePxa);
+  project.animations.length = 1;
+  const frames = project.animations[0].frames;
+  frames.length = 2;
+  for (const [i, frame] of frames.entries()) {
+    frame.cels[1] = { layerId: 'effects', pixels: Array(256).fill(i ? -1 : 1) };
+  }
+  const text = encodeAIProject(project);
+  assert.match(text, /FRAME f1 125 FROM f0\nCEL effects RASTER\nSHIFT 16 0/);
+  assert.deepEqual(decodeAIProject(text), project);
+});
+
+test('retained snapshots append drawings and overrides, preserving metadata changes without replaying the source', () => {
+  const project = decodeAIProject(sparklePxa.replace('AT glint 7 4', `AT glint 7 4
+INSTANCE glint "Hidden star" 0 1
+SPAN 1 1 11
+OVERRIDE 2 2 .`));
+  const text = encodeAIProject(project);
+  const second = text.slice(text.indexOf('FRAME f1'), text.indexOf('FRAME f2'));
+  assert.match(second, /FROM f0/);
+  assert.match(second, /INSTANCE glint "Hidden star" 0 1/);
+  assert.doesNotMatch(second, /USE glint/);
+  assert.deepEqual(decodeAIProject(text), project);
+  assert.equal(project.animations[0].frames[0].cels[1].source.ops[0].locked, undefined);
+});
+
+test('export avoids transient operation overflow when FROM would inherit a large deleted cel', () => {
+  const p = decodeAIProject(sparklePxa);
+  p.animations = p.animations.slice(0, 1);
+  p.animations[0].frames.length = 2;
+  for (const [i, frame] of p.animations[0].frames.entries()) {
+    const dot = { type: 'span', x: 0, y: 0, values: [0] };
+    frame.cels[0].source.ops = Array(16300).fill(dot);
+    frame.cels[1].source.ops = Array(i ? 0 : 100).fill(dot);
+  }
+  assert.deepEqual(decodeAIProject(encodeAIProject(p)), validateProject(p));
+});
+
+test('export rejects a pose exceeding the reader line limit before offering an unreadable file', () => {
+  assert.throws(() => encodeAIProject(longPoseProject()), /line exceeds 4096 characters/);
+});
+
 test('frame kinds (key, breakdown, in-between) survive PXA 1 and PXA 2', async () => {
   const { project } = await keyPrototype();
   const at = project.animations.findIndex(a => a.frames.length > 2), frames = project.animations[at].frames;

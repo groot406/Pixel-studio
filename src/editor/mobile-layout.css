@@ -22,10 +22,9 @@ html { touch-action: manipulation; }
   .header-actions > .icon-button { display: none; }
   .header-actions .button { flex: 0 0 auto; width: 36px; min-height: 36px; padding: 8px; border-color: transparent; }
   .header-actions .button.primary { border-color: var(--green); }
-  .app-header .header-actions .button, .header-actions #prompt-builder-button, .header-actions #ai-edit-button { position: static; width: 36px; min-height: 36px; padding: 8px; }
-  .app-header .header-actions .button span, .header-actions #prompt-builder-button span, .header-actions #ai-edit-button span { display: none; }
+  .app-header .header-actions .button span { display: none; }
   .app-header .header-actions .button svg { width: 18px; height: 18px; }
-  .header-actions #new-project, .header-actions #prompt-builder-button { display: none; }
+  .header-actions #new-project { display: none; }
 
   /* Tab bar: tabs get the room; sidebar toggles are replaced by the dock. */
   .project-tabs-bar { height: 44px; gap: 2px; padding: 0 6px; }

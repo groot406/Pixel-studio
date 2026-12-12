@@ -1,5 +1,5 @@
 /** Exact, indexed pixel operations. Transparent pixels use index -1. */
-import { artworkId, artworkBudget, validateParts, validateSource, renderParts, renderSource, cloneArtwork, pixelSpans } from './artwork.js';
+import { artworkId, artworkBudget, validateParts, validateSource, renderParts, renderSource, cloneArtwork, pixelSpans, commitRasterEdits } from './artwork.js';
 import { readOutline, compositeWithOutline } from './live-outline.js';
 import { SIZE, MAX_SIZE, MAX_TOTAL_PIXELS, MAX_COLORS, MAX_LAYERS, MAX_ANIMATIONS, MAX_FRAMES_PER_ANIMATION, MAX_TOTAL_FRAMES, pixelCount } from './limits.js';
 export { SIZE, MAX_SIZE, MAX_TOTAL_PIXELS, MAX_COLORS, MAX_LAYERS } from './limits.js';
@@ -72,6 +72,21 @@ function readPixels(value, count, paletteLength, label) {
 
 /** Validate and clone without removing blank frames. Version 1 files migrate losslessly to version 2. */
 export function validateProject(input) {
+  return readProject(input, true);
+}
+
+/** Validate editable source for storage and PXA 2. Only raster cels need to carry a pixel buffer. */
+export function validateProjectSource(input) {
+  return readProject(input, false);
+}
+
+/** Finish an editor transaction against a validated snapshot. Only the editor has a trusted baseline. */
+export function commitProjectEdit(before, draft) {
+  const rendered = commitRasterEdits(before, draft);
+  return readProject(draft, true, rendered);
+}
+
+function readProject(input, render, rendered) {
   if (!object(input) || input.format !== 'pixel-studio' || ![1, 2, 3].includes(input.version)) {
     throw new Error('This is not a supported Pixel Studio data file (versions 1, 2 and 3).');
   }
@@ -139,7 +154,7 @@ export function validateProject(input) {
   }
   const budget = artworkBudget();
   const parts = input.version === 3 ? validateParts(input.parts, palette.length, budget) : [];
-  const partImages = renderParts(parts, palette);
+  let partImages;
   const readLayerOrder=(value,label)=>{
     if(value===undefined)return undefined;
     if(!Array.isArray(value) || value.length!==layers.length || new Set(value).size!==layers.length || Array.from(value).some(id=>!layerIds.has(id))) throw new Error(`${label} layer order must contain every layer ID exactly once.`);
@@ -184,7 +199,10 @@ export function validateProject(input) {
             if (!cel) throw new Error(`${label} is missing a cel for “${layer.name}”.`);
             if (input.version === 3 && cel.source !== undefined) {
               const source = validateSource(cel.source, width, height, palette.length, parts, budget);
-              return { layerId: layer.id, source, pixels: renderSource(source, width, height, partImages) };
+              if (!render) return { layerId: layer.id, source };
+              const pixels = rendered?.has(cel) ? cel.pixels.slice()
+                : renderSource(source, width, height, partImages ??= renderParts(parts, palette));
+              return { layerId: layer.id, source, pixels };
             }
             return { layerId: layer.id, pixels: readPixels(cel.pixels, count, palette.length, `${label}, layer “${layer.name}”`) };
           });
@@ -428,12 +446,18 @@ export function mergeLayerDown(project, topId) {
 
 /** Hidden pixels count as content so cleanup cannot silently discard hidden artwork. */
 export function isFrameEmpty(project, frame) {
-  return project.layers.every((layer) => getLayerPixels(frame, layer.id).every((pixel) => pixel === -1));
+  // A hidden or off-canvas object may have no rendered pixels, yet still be editable.
+  return frame.cels.every(cel => !cel.source?.ops.length && !cel.source?.overrides.length && cel.pixels.every(pixel => pixel === -1));
 }
 
 /** Clone and explicitly remove empty frames/animations; ordinary validation remains lossless. */
 export function stripEmptyFrames(input) {
-  const project = validateProject(input);
+  return filterEmptyFrames(validateProject(input));
+}
+
+/** Filter a freshly decoded, validated project without re-rendering every cel. */
+export function filterEmptyFrames(input) {
+  const project = { ...input, animations: input.animations.map(animation => ({ ...animation })) };
   let skippedFrames = 0;
   let skippedAnimations = 0;
   project.animations = project.animations.filter((animation) => {

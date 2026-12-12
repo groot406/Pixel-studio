@@ -1,6 +1,6 @@
 import { createInPlaceEdit, setInPlaceScope, inPlaceRestriction, inPlaceDirty, inPlacePoint, beginInPlaceStroke, moveInPlaceStroke, finishInPlaceStroke, restoreInPlace, previewInPlaceEdit, prepareInPlaceEdit, PART_EDIT_TOOLS, inPlaceCanvasRect, inPlacePlacement, inPlaceMode, beginInPlaceSelection, moveInPlaceSelection, finishInPlaceSelection, selectAllInPlace, deselectInPlace, nudgeInPlaceSelection, clearInPlaceSelection, copyInPlaceSelection, pasteInPlace } from '../features/objects/in-place-edit.js';
 import { mapPaletteColors, copyObjects, pasteObject, objectPixelBounds } from '../domain/object-clipboard.js';
-import { commitRasterEdits, writeCelPixels, cloneArtwork, renderParts } from '../domain/artwork.js';
+import { writeCelPixels, cloneArtwork, renderParts } from '../domain/artwork.js';
 import { celObjects, isEmptyNode, reorderObject, reorderObjectContainer, updateObject, translateObject, forkObject, deleteObject, addObjectContainer, moveObjectToGroup, removeObjectContainer, objectBounds, hitTestObject, dropObject, resizeObject, frameObjects, orderObjects, translateObjects, translatePixelObject, deleteObjects, turnObjects, rotateObjects, tiltObjects } from '../domain/objects.js';
 import { compositionSelection, groupSelection, mergeSelection } from '../domain/layer-composition.js';
 import { transformedSize, canvasToPartPoint, instancePixel } from '../domain/geometry.js';
@@ -25,12 +25,14 @@ import { openSharedPartEditor } from './shared-part-editor.js';
 import { hasLockedInstances } from '../domain/artwork.js';
 import { openPartLibrary, renderPartsStrip, PART_DRAG_TYPE } from './part-library.js';
 import { placePartInFrames, frameRanges } from '../domain/parts.js';
-import { PXA2_GUIDE } from '../formats/pxa-v2.js';
-import { MAX_SIZE, MAX_TOTAL_PIXELS, MAX_COLORS, MAX_LAYERS, uid, getAnimationLayers, mergeLayerDown, insertProjectLayer, makeLayeredFrame, getLayerPixels, compositeFrame, stripEmptyFrames, blankProject, validateProject, linePoints, rectanglePoints, ellipsePoints, floodFill, paletteFromRgba, mapRgbaToPalette, resizePixels, nearestColor } from '../domain/project.js';
+import { renderPxaExport } from './pxa-export.js';
+import { MAX_SIZE, MAX_TOTAL_PIXELS, MAX_COLORS, MAX_LAYERS, uid, getAnimationLayers, mergeLayerDown, insertProjectLayer, makeLayeredFrame, getLayerPixels, compositeFrame, filterEmptyFrames, blankProject, validateProject, commitProjectEdit, linePoints, rectanglePoints, ellipsePoints, floodFill, paletteFromRgba, mapRgbaToPalette, resizePixels, nearestColor } from '../domain/project.js';
 import { inspectSheet, sliceSpritesheet, validateSheetMetadata } from '../formats/spritesheet.js';
 import { renderImageExport } from './export-dialog.js';
-import { encodePixelProject, decodePixelProject } from '../formats/pxs.js';
-import { encodeAIProject, decodeAIProject, AI_FORMAT_GUIDE } from '../formats/pxa.js';
+import { encodePixelProject } from '../formats/pxs.js';
+import { decodeProjectBytes } from '../formats/project-file.js';
+import { readProjectFile } from './project-reader.js';
+import { encodeAIProject } from '../formats/pxa.js';
 import { selectionBounds, clampSelectionOffset, moveSelectedPixels, outlinePixels, moveMaskedPixels, maskBounds, combineSelection, selectionMode } from '../domain/selection.js';
 import { brushPoints, snapLineEnd, transformPixels, copyPixels, pastePixels, replaceColor, connectedRegion, shadeIndex, ditherCell, pixelPerfectStep, repeatPixelChanges, changedIndices } from '../domain/toolbox.js';
 import { createObjectFromPixels, splitIntoObjects, splitPart, pixelIslands } from '../domain/object-create.js';
@@ -45,7 +47,7 @@ import { initMotionAsk, motionAskDialog } from './motion-ask.js';
 import { initMotionModes, syncMotionMode, drawMotionOverlay } from './motion-modes.js';
 import { initOutlineDialog, renderOutlineButton, outlineDialog } from './outline-dialog.js';
 import { initRigMode, syncRigMode, drawRigOverlay, toggleRigMode } from './rig-mode.js';
-import { initTimeline, renderFrameCards, frameAction, timelineKey, nextPreviewIndex, loopLabel } from './timeline.js';
+import { initTimeline, renderFrameCards, renderCanvasPlaybackPosition, frameAction, timelineKey, nextPreviewIndex, loopLabel } from './timeline.js';
 import { initOnion, drawOnion, onionSummary } from './onion.js';
 import { initEffectsPanel, renderEffectsPanel } from './effects-panel.js';
 import { initPaletteTools } from './palette-tools.js';
@@ -59,7 +61,7 @@ import { initOnboarding, offerTour } from './tour.js';
 import { initHelpCenter, openHelpCenter } from './help-center.js';
 import { initPlugins, renderPluginPanel, pluginRegistry } from '../plugins/editor.js';
 import { initPluginManager, openPluginManager } from '../plugins/manager-dialog.js';
-import { initCommandPalette } from '../plugins/command-palette.js';
+import { initCommandPalette, openCommandPalette } from '../plugins/command-palette.js';
 import { initAssistant, renderAssistant } from './assistant-panel.js';
 import { initEditorBridge } from '../bridge/editor-bridge.js';
 import { initVersions, versionsDialog, saveVersion, versionBefore, noteChange, autoSnapshot } from './versions-dialog.js';
@@ -162,8 +164,7 @@ function snapshot() {
   return {project:cloneProject(state.project),animationId:state.animationId,frameId:state.frameId,layerId:state.layerId,objectSelection:clone(state.objectSelection)};
 }
 function remember(before) {
-  commitRasterEdits(before.project,state.project);
-  state.project=validateProject(state.project);
+  state.project=commitProjectEdit(before.project, state.project);
   if (sameValue(before.project, state.project)) return false;
   pushHistory(state.undo, before);
   state.redo = [];
@@ -200,8 +201,12 @@ function restore(from, to) {
   if (state.fit) fitCanvas();
 }
 function replaceProject(project, message) {
+  openValidatedProject(validateProject(project), message);
+}
+
+/** Takes ownership of a fresh project returned by a decoder or the domain validator. */
+function openValidatedProject(clean, message) {
   if(state.inPlaceEdit)throw new Error('Apply or cancel the canvas object edit before opening another project.');
-  const clean = validateProject(project);
   finishDrawing();
   if (state.documentId) saveNow();
   const document = makeDocument(clean);
@@ -229,10 +234,11 @@ function activateDocument(id) {
   if (!document) return;
   pauseCanvasPlayback(false);
   state.documentId=id;
+  $('object-search').value = '';
   for (const key of ['project','animationId','frameId','layerId','objectSelection','undo','redo','selection','scale','fit','color','previewIndex']) state[key]=document[key];
   state.cursor=null; state.drawing=null; state.swap=false; state.swapFirst=null; state.previewTime=0;
   state.transformScope=state.selection?'selection':'frame';
-  normalizeSelection(); renderAll(); renderSaveStatus(); renderAssistant();
+  normalizeSelection(); renderAll(); renderSaveStatus();
   requestAnimationFrame(fitCanvas);
 }
 function switchDocument(id) {
@@ -853,28 +859,11 @@ function selectFrameAt(index) {
   state.frameId = frames[i].id; state.previewIndex = i; state.previewTime = 0;
   renderAll(); scheduleSave();
 }
-/** Compact thumbnails shown in the minimised Frames bar; reuses the full cards' painted canvases. */
-function renderMiniFrames(animation, selectedIndex) {
-  const strip = $('frame-mini-strip'), cards = $('frame-list').querySelectorAll('canvas');
-  strip.innerHTML = animation.frames.map((frame, index) => `<button type="button" class="frame-mini${index === selectedIndex ? ' selected' : ''}${frame.kind ? ` kind-${frame.kind}` : ''}" data-index="${index}" aria-label="Frame ${index + 1}" aria-pressed="${index === selectedIndex}" title="Frame ${index + 1} · ${frame.duration} ms"><canvas width="32" height="32"></canvas></button>`).join('');
-  strip.querySelectorAll('.frame-mini').forEach((button, index) => {
-    if (cards[index]) button.querySelector('canvas').getContext('2d').drawImage(cards[index], 0, 0);
-    button.onclick = () => selectFrameAt(index);
-  });
-  $('frame-mini-position').textContent = `${selectedIndex + 1} / ${animation.frames.length}`;
-  $('timeline-prev-frame').disabled = $('timeline-next-frame').disabled = animation.frames.length < 2 || Boolean(state.inPlaceEdit);
-  strip.querySelector('.selected')?.scrollIntoView({block:'nearest',inline:'nearest'});
-}
 function renderTimeline() {
   const animation = currentAnimation();
   const selectedIndex = animation.frames.findIndex(f => f.id === state.frameId);
-  const scroll = $('frame-list').scrollLeft;
-  $('frame-count').textContent = animation.frames.length;
   $('animation-name-label').textContent = `${animation.name} animation`;
-  $('frame-position').textContent = `Frame ${selectedIndex + 1} of ${animation.frames.length}`;
   renderFrameCards();
-  $('frame-list').scrollLeft = scroll;
-  renderMiniFrames(animation, selectedIndex);
   $('delete-frame').disabled = animation.frames.length <= 1;
   $('move-frame-left').disabled = selectedIndex <= 0;
   $('move-frame-right').disabled = selectedIndex >= animation.frames.length - 1;
@@ -1491,13 +1480,13 @@ function renderPlaybackControls() {
 }
 /** Example projects as cards in the start screen; each opens a copy in a new tab. */
 function renderSampleCards(container) {
-  container.innerHTML = state.samples.map(sample => `<button type="button" class="start-sample" data-sample="${sample.id}" aria-label="Open ${escapeHTML(sample.name)} example" title="${escapeHTML(sample.name)} · ${sample.animations} animation${sample.animations === 1 ? '' : 's'}, ${sample.frames} frames"><canvas class="sample-thumb" width="32" height="32"></canvas><span>${escapeHTML(sample.name)}</span></button>`).join('')
+  container.innerHTML = state.samples.map(sample => `<button type="button" class="start-sample" data-sample="${escapeHTML(sample.id)}" aria-label="Open ${escapeHTML(sample.name)} example" title="${escapeHTML(sample.name)} · ${sample.animations} animation${sample.animations === 1 ? '' : 's'}, ${sample.frames} frames"><canvas class="sample-thumb" width="32" height="32"></canvas><span>${escapeHTML(sample.label || sample.name)}</span></button>`).join('')
     || '<p class="helper-text">Examples could not load.</p>';
   container.querySelectorAll('[data-sample]').forEach(button => {
     const project = state.sampleData.get(button.dataset.sample);
     paintSprite(button.querySelector('canvas'), compositeFrame(project,project.animations[0].frames[0]), project.palette, false, project.width, project.height);
     button.addEventListener('click', () => {
-      try { replaceProject(clone(project), `${project.name} opened. Make it your own.`); $('modal').close(); }
+      try { replaceProject(project, `${project.name} opened. Make it your own.`); $('modal').close(); }
       catch (error) { toast(error.message); }
     });
   });
@@ -1566,6 +1555,7 @@ function setZoom(scale) {
 }
 
 function renderSelection() {
+  renderAssistant();
   $('selection-actions').hidden=!SELECT_TOOLS.includes(state.tool);
   $('make-object').hidden=Boolean(state.inPlaceEdit);
   if(state.inPlaceEdit) {
@@ -1706,7 +1696,7 @@ function beginSelection(event,point,cel) {
   const previousSelection=state.selection?clone(state.selection):null;
   // Shift adds, Alt subtracts, Shift+Alt intersects; a modified drag always draws a marquee, even inside the selection.
   const mode=selectionMode(event), moving=mode==='replace' && selectionContains(point);
-  state.drawing={pointerId:event.pointerId,tool:'select',kind:moving?'move':'marquee',mode,origin:point,last:point,before:snapshot(),cel,base:[...cel.pixels],rect:moving?{...state.selection.rect}:null,mask:moving?state.selection.mask:null,previousSelection};
+  state.drawing={pointerId:event.pointerId,tool:'select',kind:moving?'move':'marquee',mode,origin:point,last:point,before:moving?snapshot():null,cel,base:moving?[...cel.pixels]:null,rect:moving?{...state.selection.rect}:null,mask:moving?state.selection.mask:null,previousSelection};
   if (!moving) updateMarquee(state.drawing,point);
   state.transformScope='selection';
   renderSelection(); renderCanvas();
@@ -2130,7 +2120,9 @@ function finishDrawing(cancel = false) {
     if($('pixel-canvas').hasPointerCapture(drawing.pointerId))$('pixel-canvas').releasePointerCapture(drawing.pointerId);
     renderTools();renderCanvas();renderPreview();return true;
   }
-  if (cancel) {
+  if (drawing.kind === 'marquee') {
+    if (cancel) state.selection = drawing.previousSelection;
+  } else if (cancel) {
     if(['object','resize','rotate','tilt'].includes(drawing.tool))state.project=drawing.before.project;
     else drawing.cel.pixels = drawing.base;
     if (drawing.tool==='select') state.selection=drawing.previousSelection;
@@ -2155,7 +2147,6 @@ function addFrame(duplicate = false) {
     state.frameId = frame.id;
     state.previewIndex = index + 1;
   });
-  $('frame-list').querySelector('.selected')?.scrollIntoView({block:'nearest',inline:'nearest'});
 }
 function deleteFrame() {
   if (currentAnimation().frames.length <= 1) return;
@@ -2255,18 +2246,6 @@ function stepFrame(direction) {
   const index = state.canvasPlaying ? state.previewIndex : currentAnimation().frames.findIndex(frame => frame.id === state.frameId);
   state.playing = false;
   selectFrameAt(index + direction);
-}
-/** Only move the playhead; rebuilding cards and object panels on every tick would interrupt keyboard focus. */
-function renderCanvasPlaybackPosition() {
-  const index = state.previewIndex % currentAnimation().frames.length;
-  for (const [selector, className] of [['#frame-list .frame-card', 'selected'], ['#frame-mini-strip .frame-mini', 'selected'], ['#frame-ruler .ruler-cell', 'current']]) {
-    document.querySelectorAll(selector).forEach((element, i) => {
-      element.classList.toggle(className, i === index);
-      if (element.tagName === 'BUTTON') element.setAttribute('aria-pressed', String(i === index));
-    });
-  }
-  $('frame-position').textContent = `Frame ${index + 1} of ${currentAnimation().frames.length}`;
-  $('frame-mini-position').textContent = `${index + 1} / ${currentAnimation().frames.length}`;
 }
 function animationTick(time) {
   const { animation, playing } = previewAnimation();
@@ -2408,7 +2387,22 @@ function resizeDialog() {
   };
 }
 function newProjectDialog({welcome=false}={}) {
-  openDialog(welcome?'Welcome to Pixel Studio':'Start something new', `<div class="start-screen"><section class="start-blank"><form id="new-project-form"><p class="modal-body-text">Choose your canvas. What will you make?</p><label class="field"><span class="field-label">Project name</span><input id="new-project-name" value="Untitled sprite" maxlength="80" required autocomplete="off"></label>${dimensionFields('new',32,32)}<label class="check-row"><input id="keep-palette" type="checkbox" checked><span>Keep my current color palette</span></label><p class="helper-text">Opens in a new tab. Your other projects stay open.</p><div class="notice"><strong>Start from an idea</strong><p>Build a prompt with the pixel format and your animation plan. No example artwork needed.</p><button type="button" id="new-project-prompt" class="text-button">Build an AI prompt ↗</button></div><div class="modal-actions"><button type="button" class="button" id="cancel-new">${welcome?'Keep exploring':'Cancel'}</button><button type="submit" class="button primary">Create project</button></div></form></section><section class="start-examples" aria-labelledby="start-examples-title"><div class="start-examples-head"><h3 id="start-examples-title" class="start-heading">Or open an example</h3><button type="button" id="download-samples" class="text-button">Data files ↗</button></div><div id="start-sample-list" class="start-sample-list"></div></section></div>`, welcome?'WELCOME':'NEW PROJECT');
+  openDialog(welcome?'Welcome to Pixel Studio':'New project', `<div class="start-screen">
+    <form id="new-project-form" class="start-blank">
+      <label class="field"><span class="field-label">Project name</span><input id="new-project-name" value="Untitled sprite" maxlength="80" required autocomplete="off"></label>
+      ${dimensionFields('new',32,32)}
+      <label class="check-row"><input id="keep-palette" type="checkbox" checked>Keep current palette</label>
+      <div class="modal-actions"><button type="button" class="button" id="cancel-new">${welcome?'Explore editor':'Cancel'}</button><button type="submit" class="button primary">Create project</button></div>
+    </form>
+    <section class="start-options" aria-label="More ways to start">
+      <button class="choice-card" id="start-open">${icon('folder')}<span><strong>Open project</strong><small>PXA, PXS or Pixel Studio JSON</small></span>${icon('chevron')}</button>
+      <button class="choice-card" id="start-image">${icon('image')}<span><strong>Import image</strong><small>Clean up a PNG, JPG, WebP or GIF</small></span>${icon('chevron')}</button>
+      <button class="choice-card" id="new-project-prompt">${icon('spark')}<span><strong>Build an AI prompt</strong><small>Use this canvas size and palette</small></span>${icon('chevron')}</button>
+      <div class="start-examples"><div class="start-examples-head"><h3 class="start-heading">Open an example</h3><button type="button" id="download-samples" class="text-button">Data files ↗</button></div><div id="start-sample-list" class="start-sample-list"></div></div>
+    </section>
+  </div>`, 'PIXEL STUDIO');
+  $('start-open').onclick = () => { $('modal').close(); chooseProjectFile(); };
+  $('start-image').onclick = () => { $('modal').close(); $('png-file-input').click(); };
   $('modal').classList.add('start-modal');
   if(welcome)$('modal').addEventListener('close',offerTour,{once:true});
   renderSampleCards($('start-sample-list'));
@@ -2434,11 +2428,22 @@ function newProjectDialog({welcome=false}={}) {
   $('new-project-name').focus();
   $('new-project-name').select();
 }
+function chooseProjectFile(skipEmpty = false) {
+  const input = $('data-file-input');
+  input.dataset.skipEmpty = String(skipEmpty);
+  input.click();
+}
 function importDialog() {
-  openDialog('Bring your pixels in', `<p class="modal-body-text">Pick up a project, paste AI pixel data, or slice a whole animation sheet.</p><div class="import-choices"><button class="choice-card" id="choose-data">${icon('file')}<span><strong>Pixel data file</strong><small>AI text .pxa, compact .pxs, or legacy .pixel.json.</small></span>${icon('chevron')}</button><button class="choice-card" id="choose-ai-text">${icon('select')}<span><strong>Paste AI pixel data</strong><small>Turn an AI response into editable pixels and animations.</small></span>${icon('chevron')}</button><button class="choice-card" id="choose-png">${icon('image')}<span><strong>Image</strong><small>PNG, JPG or WebP. Cleans up AI and upscaled pixel art automatically. Or paste with ⌘V.</small></span>${icon('chevron')}</button><button class="choice-card" id="choose-ai-image">${icon('spark')}<span><strong>Generate with an image model</strong><small>Describe a sprite; OpenAI, Gemini or any chatbot draws it and it is cleaned into real pixels.</small></span>${icon('chevron')}</button><button class="choice-card" id="choose-sheet">${icon('grid')}<span><strong>Spritesheet PNG</strong><small>Rows become animations. Columns become frames.</small></span>${icon('chevron')}</button></div>${skipEmptyControl('import-skip-empty')}<p class="helper-text">Fully transparent frames and empty animation rows are skipped. Uncheck to preserve intentional blank frames. Artwork on hidden layers is kept in pixel data.</p><div class="notice">Everything is edited in your browser. Your images and project files are not uploaded.</div>`, 'IMPORT');
-  bindSkipEmpty('import-skip-empty');
-  $('choose-data').onclick = () => { $('modal').close(); $('data-file-input').click(); };
-  $('choose-ai-text').onclick = importAITextDialog;
+  openDialog('Open a file or paste artwork', `<div class="import-choices">
+    <button class="choice-card" id="choose-data">${icon('folder')}<span><strong>Open project</strong><small>.pxa, .pxs or .pixel.json · ⌘/Ctrl O</small></span>${icon('chevron')}</button>
+    <button class="choice-card" id="choose-ai-text">${icon('file')}<span><strong>Paste PXA text</strong><small>Open a PXA 1 or 2 document from a chatbot or text editor.</small></span>${icon('chevron')}</button>
+    <button class="choice-card" id="choose-png">${icon('image')}<span><strong>Import image</strong><small>Clean up PNG, JPG or WebP artwork. You can also paste an image.</small></span>${icon('chevron')}</button>
+    <button class="choice-card" id="choose-sheet">${icon('grid')}<span><strong>Slice a sprite sheet</strong><small>Turn PNG rows into animations and columns into frames.</small></span>${icon('chevron')}</button>
+    <button class="choice-card" id="choose-ai-image">${icon('spark')}<span><strong>Generate an image</strong><small>Describe a sprite, then turn the result into editable pixels.</small></span>${icon('chevron')}</button>
+  </div><label class="check-row"><input id="import-skip-empty" type="checkbox">Skip empty frames in project files and pasted text</label>
+  <p class="helper-text">Files open locally in a new tab. Dropping a project on the canvas keeps every frame.</p>`, 'IMPORT');
+  $('choose-data').onclick = () => { const skip = $('import-skip-empty').checked; $('modal').close(); chooseProjectFile(skip); };
+  $('choose-ai-text').onclick = () => importAITextDialog($('import-skip-empty').checked);
   $('choose-png').onclick = () => { $('modal').close(); $('png-file-input').click(); };
   $('choose-ai-image').onclick = openAiImageDialog;
   $('choose-sheet').onclick = () => { $('modal').close(); $('sheet-file-input').click(); };
@@ -2447,35 +2452,41 @@ function skipEmptyControl(id) {
   return `<label class="check-row"><input id="${id}" type="checkbox"${state.importSkipEmpty?' checked':''}><span>Skip empty frames</span></label>`;
 }
 function bindSkipEmpty(id) { $(id).onchange = event => { state.importSkipEmpty=event.target.checked; }; }
-async function readPixelData(bytes, expectedFormat='auto') {
-  const binary = [80,88,83,84].every((value,index)=>bytes[index]===value);
-  if (binary || expectedFormat==='binary') return decodePixelProject(bytes);
-  const text=new TextDecoder().decode(bytes);
-  const firstLine=text.split(/\r?\n/).map(line=>line.trim()).find(line=>line && !line.startsWith('#')) || '';
-  if (expectedFormat==='ai' || /^PXA\s/.test(firstLine)) return decodeAIProject(text);
-  let input;
-  try { input=JSON.parse(text); }
-  catch { throw new Error('Choose a Pixel Studio .pxa or .pxs file, or a legacy .pixel.json file. This data could not be read.'); }
-  return validateProject(input);
-}
-function acceptImportedProject(clean) {
-  const {project,skippedFrames,skippedAnimations} = state.importSkipEmpty ? stripEmptyFrames(clean) : {project:clean,skippedFrames:0,skippedAnimations:0};
+function acceptImportedProject(clean, skipEmpty = false) {
+  const {project,skippedFrames,skippedAnimations} = skipEmpty ? filterEmptyFrames(clean) : {project:clean,skippedFrames:0,skippedAnimations:0};
   const skipped = skippedFrames ? ` Skipped ${skippedFrames} empty frame${skippedFrames===1?'':'s'}${skippedAnimations?` and ${skippedAnimations} empty animation${skippedAnimations===1?'':'s'}`:''}.` : '';
-  replaceProject(project, `${project.name} imported with objects, animations, and colors.${skipped}`);
+  openValidatedProject(project, `${project.name} opened.${skipped}`);
 }
-function importAITextDialog() {
-  openDialog('From a prompt to pixels', `<p class="modal-body-text">Paste the complete <strong>PXA 1</strong> response from ChatGPT. To create new artwork, use <button id="import-build-prompt" class="text-button">AI prompt</button> to describe it and plan its animations. For edits, Export → AI pixel data → Copy AI prompt includes your current artwork.</p><form id="import-ai-form"><label class="field"><span class="field-label">AI pixel data</span><textarea id="ai-import-text" class="ai-text-input" spellcheck="false" autocapitalize="off" placeholder="PXA 1&#10;SIZE 32 32&#10;…" required></textarea></label>${skipEmptyControl('ai-skip-empty')}<p class="helper-text">Layers, colors, and animations are validated before opening a new project tab. Your other projects stay open. Uncheck “Skip empty frames” to keep deliberate blank frames.</p><p id="ai-import-error" class="sheet-error" role="alert" hidden></p><div class="modal-actions"><button type="button" id="cancel-ai-import" class="button">Cancel</button><button class="button primary" type="submit">Import AI pixel data</button></div></form>`, 'AI PIXEL DATA');
-  bindSkipEmpty('ai-skip-empty');
+function importAITextDialog(skipEmpty = false) {
+  openDialog('Paste PXA text', `<form id="import-ai-form">
+    <p class="modal-body-text">Paste the complete PXA 1 or PXA 2 document. Include END for PXA 2. To start from an idea, <button type="button" id="import-build-prompt" class="text-button">build a prompt</button>.</p>
+    <label class="field"><span class="field-label">Project text</span><textarea id="ai-import-text" class="ai-text-input" spellcheck="false" autocapitalize="off" placeholder="PXA 2&#10;SIZE 32 32&#10;…" required></textarea></label>
+    <label class="check-row"><input id="ai-skip-empty" type="checkbox"${skipEmpty === true ? ' checked' : ''}>Skip empty frames</label>
+    <p id="ai-import-error" class="sheet-error" role="alert" hidden></p>
+    <div class="modal-actions"><button type="button" id="cancel-ai-import" class="button">Cancel</button><button class="button primary" type="submit">Open in new tab</button></div></form>`, 'IMPORT');
   $('import-build-prompt').onclick=()=>promptBuilderDialog();
   $('cancel-ai-import').onclick=()=>$('modal').close();
-  $('import-ai-form').onsubmit=event=>{
+  $('import-ai-form').onsubmit=async event=>{
     event.preventDefault();
+    const form = event.currentTarget, submit = form.querySelector('[type=submit]');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    submit.textContent = 'Opening…';
+    $('ai-import-error').hidden = true;
     try {
       let text=$('ai-import-text').value.trim();
       if (/^```(?:pxa|text|plaintext)?\s*\n/i.test(text) && /\n```\s*$/.test(text)) text=text.replace(/^```(?:pxa|text|plaintext)?\s*\n/i,'').replace(/\n```\s*$/,'');
-      acceptImportedProject(decodeAIProject(text));
+      const clean = await readProjectFile(new File([text], 'pasted.pxa'));
+      if (!form.isConnected || !$('modal').open) return;
+      acceptImportedProject(clean, $('ai-skip-empty').checked);
       $('modal').close();
-    } catch(error) { $('ai-import-error').textContent=error.message; $('ai-import-error').hidden=false; }
+    } catch(error) {
+      if (!form.isConnected) return;
+      $('ai-import-error').textContent=error.message;
+      $('ai-import-error').hidden=false;
+      submit.disabled = false;
+      submit.textContent = 'Open in new tab';
+    }
   };
   $('ai-import-text').focus();
 }
@@ -2515,12 +2526,12 @@ function bindFileDrop() {
   // A file dropped beside the canvas should not navigate away from the editor.
   for(const type of ['dragover','drop'])window.addEventListener(type,event=>{if(hasFiles(event) && !stage.contains(event.target))event.preventDefault();});
 }
-async function importData(file) {
+async function importData(file, skipEmpty = false) {
+  const timer = setTimeout(() => toast(`Opening ${file.name}…`), 180);
   try {
-    if (file.size > 25 * 1024 * 1024) throw new Error('Please choose a pixel data file smaller than 25 MB.');
-    const format=/\.pxs$/i.test(file.name)?'binary':/\.pxa$/i.test(file.name)?'ai':'auto';
-    acceptImportedProject(await readPixelData(new Uint8Array(await file.arrayBuffer()),format));
+    acceptImportedProject(await readProjectFile(file), skipEmpty);
   } catch (error) { showImportError(error.message); }
+  finally { clearTimeout(timer); }
 }
 function showImportError(message) {
   openDialog('Could not import this file', `<p class="modal-body-text">${escapeHTML(message)}</p><div class="notice">Your current project is still here, unchanged.</div><div class="modal-actions"><button id="try-import" class="button primary">Choose another file</button></div>`, 'IMPORT');
@@ -2814,22 +2825,28 @@ function downloadBlob(blob, name) {
   document.body.append(anchor); anchor.click(); anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-function exportData(version = state.project.version === 3 ? 2 : 1) {
+function exportData() {
   try {
-    downloadBlob(new Blob([encodeAIProject(state.project,{version})],{type:'text/plain;charset=utf-8'}), `${fileName(state.project.name)}.pxa`);
-    toast('AI pixel data exported. All layers and animations are included.');
+    downloadBlob(new Blob([encodeAIProject(state.project,{version:2})],{type:'text/plain;charset=utf-8'}), `${fileName(state.project.name)}.pxa`);
+    toast('PXA 2 downloaded with all layers and animations.');
   } catch(error) { toast(`Could not export: ${error.message}`); }
 }
 async function exportBinaryData() {
   try {
-    const project = validateProject(state.project);
+    const project = state.project;
     const bytes = await encodePixelProject(project);
     downloadBlob(new Blob([bytes],{type:'application/octet-stream'}), `${fileName(project.name)}.pxs`);
     toast('Pixel data exported, including every layer, animation, and color.');
   } catch (error) { toast(`Could not export: ${error.message}`); }
 }
 function exportDialog() {
-  openDialog('Take your pixels with you', `<div class="export-tabs" role="tablist" aria-label="Export format"><button id="export-ai-tab" class="export-tab active" role="tab" aria-selected="true">${icon('file')} AI pixel data</button><button id="export-data-tab" class="export-tab" role="tab" aria-selected="false">${icon('file')} Compact file</button><button id="export-png-tab" class="export-tab" role="tab" aria-selected="false">${icon('image')} PNG image</button><button id="export-sheet-tab" class="export-tab" role="tab" aria-selected="false">${icon('grid')} Sprite sheet</button><button id="export-anim-tab" class="export-tab" role="tab" aria-selected="false">${icon('play')} GIF / APNG</button></div><div id="export-options"></div>`, 'EXPORT');
+  openDialog('Export artwork', `<div class="export-tabs" role="tablist" aria-label="Export format">
+    <button id="export-ai-tab" class="export-tab active" role="tab" aria-selected="true">${icon('file')} PXA project</button>
+    <button id="export-data-tab" class="export-tab" role="tab" aria-selected="false">${icon('file')} PXS raster</button>
+    <button id="export-png-tab" class="export-tab" role="tab" aria-selected="false">${icon('image')} PNG image</button>
+    <button id="export-sheet-tab" class="export-tab" role="tab" aria-selected="false">${icon('grid')} Sprite sheet</button>
+    <button id="export-anim-tab" class="export-tab" role="tab" aria-selected="false">${icon('play')} GIF / APNG</button>
+  </div><div id="export-options"></div>`, 'EXPORT');
   const activate = (name) => {
     for (const type of ['ai','data','png','sheet','anim']) {
       $(`export-${type}-tab`).classList.toggle('active',type===name);
@@ -2837,42 +2854,32 @@ function exportDialog() {
     }
     $('modal').classList.add('wide','export-modal');
   };
-  const aiView = () => {
+  const projectView = () => {
     activate('ai');
-    let version=state.project.version===3?2:1;
-    let data=encodeAIProject(state.project,{version});
-    $('export-options').innerHTML=`<p class="modal-body-text">PXA 2 preserves reusable parts, placements and local edits. PXA 1 exports raster pixels and timings; shared instances and optional grouping are baked into pixels. Files with custom stack orders require a reader supporting ORDER and FRAMEORDER. Use PXA 2 to preserve the complete object structure.</p><label class="field"><span class="field-label">PXA version</span><select id="pxa-export-version"><option value="2">PXA 2 · editable parts</option><option value="1">PXA 1 · raster copy</option></select></label><label class="field"><span class="field-label">${escapeHTML(fileName(state.project.name))}.pxa</span><textarea id="ai-export-text" class="ai-data-preview" readonly spellcheck="false" aria-label="AI pixel data"></textarea></label><p class="ai-data-stats">${data.length.toLocaleString()} characters · ${totalFrames()} frames · ${state.project.layers.length} layers · no JSON</p><div class="notice"><strong>Edit with ChatGPT:</strong> copy the AI prompt, add your request, then paste the response into Import → Paste AI pixel data. “Copy AI prompt” includes the format guide and this project; it does not send anything automatically. Starting something new? <button id="export-build-prompt" class="text-button">Build a creation prompt</button> with no example needed.</div><div class="modal-actions ai-export-actions"><button id="copy-ai-data" class="button">Copy data</button><button id="copy-ai-prompt" class="button">Copy AI prompt</button><button id="download-ai-data" class="button primary">${icon('import')} Download .pxa</button></div>`;
-    $('ai-export-text').value=data;
-    $('pxa-export-version').value=String(version);
-    $('pxa-export-version').onchange=()=>{version=Number($('pxa-export-version').value);data=encodeAIProject(state.project,{version});$('ai-export-text').value=data;document.querySelector('.ai-data-stats').textContent=`${data.length.toLocaleString()} characters · ${totalFrames()} frames · ${state.project.layers.length} layers`;};
-    const copyText=async(text,message)=>{
-      try { await navigator.clipboard.writeText(text); toast(message); }
-      catch { $('ai-export-text').value=text; $('ai-export-text').focus(); $('ai-export-text').select(); toast('Text selected. Press Ctrl/⌘ C to copy it.'); }
-    };
-    $('copy-ai-data').onclick=()=>copyText(data,'AI pixel data copied.');
-    $('export-build-prompt').onclick=()=>promptBuilderDialog();
-    $('copy-ai-prompt').onclick=()=>copyText(`Edit this Pixel Studio project. My request: [describe the change here].\nReturn one complete PXA ${version} document, without Markdown fences or explanation. Preserve unrelated artwork, layers, animations, frame durations, and palette entries.\n\n${version===2?PXA2_GUIDE:AI_FORMAT_GUIDE}\n\nPROJECT TO EDIT\n${data}`,'AI prompt copied. Add your request in ChatGPT.');
-    $('download-ai-data').onclick=()=>{exportData(version);$('modal').close();};
+    renderPxaExport($('export-options'), {
+      project: state.project, animation: currentAnimation(), frame: currentFrame(),
+      name: fileName(state.project.name), icon, paint: paintSprite, download: downloadBlob, toast, close: () => $('modal').close(),
+    });
   };
   const dataView = () => {
     activate('data');
     const totalFrames = state.project.animations.reduce((n,a) => n + a.frames.length,0);
-    $('export-options').innerHTML = `<div class="export-summary">${icon('file')}<strong>${escapeHTML(fileName(state.project.name))}.pxs</strong><span>${state.project.palette.length} colors · ${state.project.layers.length} layers · ${state.project.animations.length} animations · ${totalFrames} frames</span></div><p class="modal-body-text">A compact binary project file with your fixed palette, all layers (including hidden ones), named animations, frame timings, and exact pixel data. Lossless compression keeps downloads small.</p><div class="notice">PXS saves a raster copy of each container, including its stack order. Shared instances, object settings, and optional grouping are baked into pixels; use PXA 2 to keep them editable. Animation and frame order require an updated PXS reader. When importing, uncheck “Skip empty frames” to preserve deliberate blank frames.</div><div class="modal-actions"><button id="download-data" class="button primary">${icon('import')} Download pixel data</button></div>`;
+    $('export-options').innerHTML = `<div class="export-summary">${icon('file')}<strong>${escapeHTML(fileName(state.project.name))}.pxs</strong><span>${state.project.palette.length} colors · ${state.project.layers.length} layers · ${state.project.animations.length} animations · ${totalFrames} frames</span></div><p class="modal-body-text">A compact binary project file with your fixed palette, all layers (including hidden ones), named animations, frame timings, and exact pixel data. Lossless compression keeps downloads small.</p><div class="notice">PXS saves a raster copy of each container, including its stack order. Shared instances, object settings, and optional grouping are baked into pixels; use PXA 2 to keep them editable. Animation and frame order require an updated PXS reader.</div><div class="modal-actions"><button id="download-data" class="button primary">${icon('import')} Download pixel data</button></div>`;
     $('download-data').onclick = () => { exportBinaryData(); $('modal').close(); };
   };
   const imageView = (tab) => () => {
     activate(tab);
     renderImageExport($('export-options'),tab,{project:state.project,animationId:state.animationId,frameId:state.frameId,layerId:currentLayer().id,layerName:currentLayer().name,name:state.project.name,download:downloadBlob,toast,icon,escapeHTML});
   };
-  $('export-ai-tab').onclick = aiView;
+  $('export-ai-tab').onclick = projectView;
   $('export-data-tab').onclick = dataView;
   $('export-png-tab').onclick = imageView('png');
   $('export-sheet-tab').onclick = imageView('sheet');
   $('export-anim-tab').onclick = imageView('anim');
-  aiView();
+  projectView();
 }
 function samplesDialog() {
-  openDialog('Little things, ready to go', `<p class="modal-body-text">${state.samples.length} sample projects, including a PXA 2 example with reusable parts. Download a file and use Import → Pixel data file to load it again.</p><label class="field"><span class="field-label">Data format</span><select id="sample-file-format"><option value="ai">AI pixel text · .pxa</option><option value="binary">Compressed binary · .pxs</option></select></label><div class="download-list" id="sample-downloads"></div>`, 'SAMPLE FILES');
+  openDialog('Download examples', `<p class="modal-body-text">Choose a project to download, then use Open project to edit it.</p><label class="field"><span class="field-label">File format</span><select id="sample-file-format"><option value="ai">PXA text · .pxa</option><option value="binary">Compressed raster · .pxs</option></select></label><div class="download-list" id="sample-downloads"></div>`, 'SAMPLE FILES');
   const render=()=>{ $('sample-downloads').innerHTML=state.samples.map(sample=>{const file=$('sample-file-format').value==='ai'?sample.aiFile:(sample.binaryFile||sample.file);return `<a class="download-row" href="./samples/${file}" download="${file}"><img width="48" height="48" src="./samples/${sample.thumbnail||sample.id}.png" alt=""><span><strong>${escapeHTML(sample.name)}</strong><small>${sample.animations} animations · ${sample.frames} frames</small></span>${icon('import')}</a>`;}).join(''); };
   $('sample-file-format').onchange=render;
   render();
@@ -2906,6 +2913,16 @@ function bindEvents() {
   const trackShift=event=>{if(state.shiftHeld!==event.shiftKey){state.shiftHeld=event.shiftKey;if(state.cursor)renderCanvas();}};
   window.addEventListener('keydown',trackShift);window.addEventListener('keyup',trackShift);
   window.addEventListener('blur',()=>{state.shiftHeld=false;});
+  $('find-command').onclick = openCommandPalette;
+  $('find-command').querySelector('kbd').textContent = /Mac/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
+  $('object-search').oninput = renderLayers;
+  $('ai-tools-list').addEventListener('click', event => {
+    if (event.target.closest('button')) $('ai-tools-list').hidePopover();
+  }, true);
+  $('ai-tools-list').addEventListener('keydown', event => event.stopPropagation());
+  $('ai-motion-button').onclick = () => motionAskDialog();
+  $('ai-image-button').onclick = openAiImageDialog;
+  $('ai-paste-button').onclick = () => importAITextDialog();
   $('prompt-builder-button').onclick=()=>promptBuilderDialog();
   $('ai-edit-button').onclick=aiEditDialog;
   $('edit-animation-ai').onclick=aiEditDialog;
@@ -3075,7 +3092,9 @@ function bindEvents() {
   });
   $('data-file-input').onchange = async event => {
     const file = event.target.files[0]; event.target.value = '';
-    if (file) await importData(file);
+    const skipEmpty = event.target.dataset.skipEmpty === 'true';
+    delete event.target.dataset.skipEmpty;
+    if (file) await importData(file, skipEmpty);
   };
   document.addEventListener('paste', event => {
     const target = event.target;
@@ -3114,6 +3133,7 @@ function bindEvents() {
     if(state.inPlaceEdit){canvasPartKey(event,key);return;}
     if ((event.ctrlKey || event.metaKey) && key === 'z') { event.preventDefault(); event.shiftKey ? restore(state.redo,state.undo) : restore(state.undo,state.redo); return; }
     if ((event.ctrlKey || event.metaKey) && key === 'y') { event.preventDefault(); restore(state.redo,state.undo); return; }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === 'o') { event.preventDefault(); chooseProjectFile(); return; }
     if ((event.ctrlKey || event.metaKey) && key === 's') { event.preventDefault(); exportData(); return; }
     if ((event.ctrlKey || event.metaKey) && key === 'a' && ['object','resize'].includes(state.tool)) {event.preventDefault();selectAllObjects();return;}
     if ((event.ctrlKey || event.metaKey) && key === 'a') {event.preventDefault();selectAllPixels();return;}
@@ -3186,7 +3206,7 @@ async function init() {
     const loaded = await Promise.all(samples.map(async sample => {
       const response = await fetch(`./samples/${sample.file}`);
       if (!response.ok) throw new Error(`${sample.name} unavailable`);
-      const project = await readPixelData(new Uint8Array(await response.arrayBuffer()));
+      const { project } = await decodeProjectBytes(await response.arrayBuffer());
       state.sampleData.set(sample.id, project);
       return sample;
     }));

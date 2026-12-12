@@ -89,10 +89,15 @@ test('the bundled server runs outside the repo and asks for a workspace from the
   const rpc = (method, params) => new Promise(done => { const n = ++id; waiting.set(n, done); child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: n, method, params })}\n`); });
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.match(init.result.instructions, /call set_workspace/);
-  assert.ok((await rpc('tools/list')).result.tools.some(tool => tool.name === 'set_workspace'));
+  assert.equal(init.result.serverInfo.version, (await json(join(plugin, 'plugin.json'))).version);
+  const { tools } = (await rpc('tools/list')).result;
+  assert.ok(tools.some(tool => tool.name === 'set_workspace'));
+  assert.ok(tools.find(tool => tool.name === 'read_project').inputSchema.properties.frame);
   assert.equal((await rpc('tools/call', { name: 'set_workspace', arguments: { path: '/' } })).result.isError, true);
   assert.equal((await rpc('tools/call', { name: 'set_workspace', arguments: { path: project } })).result.isError, undefined);
-  assert.equal((await rpc('tools/call', { name: 'create_project', arguments: { path: 'hero.pxa', width: 8, height: 8 } })).result.isError, undefined);
+  assert.equal((await rpc('tools/call', { name: 'create_project', arguments: { path: 'hero.pxa', width: 512, height: 8, frames: 2 } })).result.isError, undefined);
+  const frame = await rpc('tools/call', { name: 'read_project', arguments: { path: 'hero.pxa', frame: 1 } });
+  assert.deepEqual(frame.result.content[0].text.match(/^FRAME \S+/gm), ['FRAME idle-2']);
   assert.match(await readFile(join(project, 'hero.pxa'), 'utf8'), /^PXA 2/);
   assert.deepEqual(await readdir(join(plugin, 'server')), ['local', 'package.json', 'public', 'skills', 'src']);
 });

@@ -55,6 +55,19 @@ test('MCP handshake lists tools, resources and prompts', async t => {
   assert.match(stderr(), /ready/);
 });
 
+test('create_project accepts wide canvases and rejects excess frame storage before writing', async t => {
+  const { call, root } = await startMcp(t);
+  const args = { path: 'wide.pxa', width: 2048, height: 8, frames: 2 };
+  const created = await call('create_project', args);
+  assert.ok(!created.isError, created.content[0].text);
+  const original = await readFile(`${root}/wide.pxa`, 'utf8');
+  assert.match(original, /^SIZE 2048 8$/m);
+  const rejected = await call('create_project', { ...args, height: 2048, overwrite: true });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /pixel limit/i);
+  assert.equal(await readFile(`${root}/wide.pxa`, 'utf8'), original);
+});
+
 test('create, render, write and export projects inside the workspace', async t => {
   const { rpc, call, root } = await startMcp(t);
   await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });

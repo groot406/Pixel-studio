@@ -6,6 +6,8 @@ import { readFile, realpath, stat, access } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PXA2_GUIDE } from '../src/formats/pxa-v2.js';
+import { MAX_FRAMES_PER_ANIMATION, MAX_SIZE } from '../src/domain/limits.js';
+import { editorSnapshot, SNAPSHOT_SCOPES } from '../src/bridge/project-snapshot.js';
 import { AI_FORMAT_GUIDE } from '../src/formats/pxa.js';
 import { buildCreationPrompt } from '../src/features/ai/prompt-builder.js';
 import { decodeAIProject } from '../src/formats/pxa.js';
@@ -88,10 +90,10 @@ function toolTable() {
         properties: {
           path: path('New file path inside the workspace, e.g. "sprites/hero.pxa".'),
           name: { type: 'string', maxLength: 120, description: 'Project name.' },
-          width: { type: 'integer', minimum: 1, maximum: 256, default: 32 }, height: { type: 'integer', minimum: 1, maximum: 256, default: 32 },
+          width: { type: 'integer', minimum: 1, maximum: MAX_SIZE, default: 32 }, height: { type: 'integer', minimum: 1, maximum: MAX_SIZE, default: 32 },
           palette: { description: 'Palette preset id (see list_palette_presets) or an array of #rrggbb colours (1–64). Default: Pixel Studio 16-colour palette.', oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
           animation: { type: 'string', description: 'First animation name. Default "Idle".' },
-          frames: { type: 'integer', minimum: 1, maximum: 256, default: 1 }, fps: { type: 'integer', minimum: 1, maximum: 60, default: 8 },
+          frames: { type: 'integer', minimum: 1, maximum: MAX_FRAMES_PER_ANIMATION, default: 1 }, fps: { type: 'integer', minimum: 1, maximum: 60, default: 8 },
           overwrite: { type: 'boolean', default: false },
         },
       },
@@ -341,12 +343,25 @@ function toolTable() {
     },
     editor_get_project: {
       title: 'Get editor project',
-      description: 'Get the project open in the user\'s Pixel Studio editor (the active tab) as PXA 2 text, plus a PNG preview of the current frame. Requires Pixel Studio Local running with the editor open.',
-      inputSchema: { type: 'object', properties: { preview: { type: 'boolean', default: true }, strip: { type: 'boolean', default: false, description: 'Preview the whole current animation.' } }, additionalProperties: false },
+      description: 'Read the active Pixel Studio Local tab as PXA 2 with an optional PNG. For large projects request the current animation or frame. Keep extracts separate from the complete project.',
+      inputSchema: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          scope: { type: 'string', enum: SNAPSHOT_SCOPES, default: 'project', description: 'Whole tab, current animation or current frame with its parts.' },
+          preview: { type: 'boolean', default: true },
+          strip: { type: 'boolean', default: false, description: 'Preview the whole current animation. Requires project or animation scope.' },
+        },
+      },
       annotations: { readOnlyHint: true },
       run: async (a, ctx) => {
-        const r = await callBridge('get_project', {}, { directory: ctx.bridgeDirectory });
-        const out = [text(`Editor tab "${r.name}" — current animation ${r.animationId}, frame ${r.frameId}.\n\n${r.pxa}`)];
+        const scope = a.scope ?? 'project';
+        if (scope === 'frame' && a.strip) throw new ToolError('Use animation scope to preview a strip.');
+        const tab = await callBridge('get_project', { scope }, { directory: ctx.bridgeDirectory });
+        // Earlier Local editors ignore scope and always return the complete tab. Filter before replying to the agent.
+        const r = scope !== 'project' && !tab.scope
+          ? editorSnapshot({ ...tab, project: decodeAIProject(tab.pxa) }, scope) : tab;
+        const warning = scope === 'project' ? '' : ` Partial ${scope} extract. Use mode "new-tab" for this extract or merge changes into the complete project before replacing.`;
+        const out = [text(`Editor tab "${r.name}" — current animation ${r.animationId}, frame ${r.frameId}.${warning}\n\n${r.pxa}`)];
         if (a.preview !== false) out.push((await preview(decodeAIProject(r.pxa), { animation: r.animationId, frame: a.strip ? undefined : r.frameId, strip: !!a.strip })).content);
         return out;
       },

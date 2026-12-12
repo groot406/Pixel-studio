@@ -1,6 +1,6 @@
 {
   "name": "pixel-studio-32",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "A pixel-art animation editor with personal local Codex editing",

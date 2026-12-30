@@ -17,6 +17,7 @@ export const PROTOCOL_VERSION = '2025-06-18';
 const SUPPORTED_VERSIONS = [PROTOCOL_VERSION, '2025-03-26', '2024-11-05'];
 const INSTRUCTIONS = `Pixel Studio is a pixel-art and sprite-animation editor. Projects are plain-text PXA 2 documents (.pxa) or binary .pxs files inside the workspace root.
 Workflow: pixel_guide → create_project or read_project → edit the PXA text → write_project (validates; returns line-precise errors or a preview image) → look at the preview and iterate → export (PNG, sprite sheet, GIF).
+For large files, inspect project_info then read_project with animation and frame (ID or zero-based index). For an open Local tab use editor_get_project with scope "frame" or "animation". Save extracts separately. Only replace a file or tab with the complete project.
 Use apply_template for walk/run/jump/idle/wave/hover on rigged characters (BONE lines), image_to_pixels to clean up generated images, and set_palette for palette presets.
 editor_* tools edit the project open in the user's Pixel Studio Local editor (live bridge); every applied change is one undo step for the user.`;
 

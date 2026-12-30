@@ -2,7 +2,7 @@
  * Device-local project storage. Closing a tab never deletes its saved document. Each save also keeps the previous
  * record as a last good copy, project versions are stored as packed text (domain/versions.js), and journals hold crash-recovery copies.
  */
-import { getAnimationLayers, validateProject, MAX_SIZE } from '../domain/project.js';
+import { getAnimationLayers, validateProject, validateProjectSource, MAX_SIZE } from '../domain/project.js';
 import { celObjects } from '../domain/objects.js';
 
 const DATABASE_NAME = 'pixel-studio-workspace';
@@ -12,9 +12,9 @@ const SESSION_KEY = 'workspace';
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const identifier = value => typeof value === 'string' && value.length <= 200 && value.trim().length > 0;
 
-function documentRecord(input) {
+function documentRecord(input, readProject) {
   if (!object(input) || !identifier(input.id)) throw new Error('A saved project needs a valid document ID.');
-  const project = validateProject(input.project);
+  const project = readProject(input.project);
   const animation = project.animations.find(item => item.id === input.animationId) || project.animations[0];
   const frame = animation.frames.find(item => item.id === input.frameId) || animation.frames[0];
   const layers = [...getAnimationLayers(project,animation,frame)].reverse();
@@ -85,7 +85,7 @@ const byNewest = list => list.sort((a, b) => b.createdAt - a.createdAt);
 
 function readDocument(record) {
   if (!record) return null;
-  try { return documentRecord(record); }
+  try { return documentRecord(record, validateProject); }
   catch { return null; } // One corrupt file must not prevent other tabs from opening.
 }
 
@@ -105,7 +105,7 @@ export function memoryStore() {
     async saveSession(input) { session = sessionRecord(input); },
     async getDocument(id) { return readDocument(documents.get(id)) || readDocument(backups.get(id)); },
     async saveDocument(input) {
-      const document = documentRecord(input);
+      const document = documentRecord(input, validateProjectSource);
       if (documents.has(document.id)) backups.set(document.id, documents.get(document.id));
       documents.set(document.id, document);
     },
@@ -160,7 +160,7 @@ function persistentStore(database) {
     },
     /** One transaction: the previous record becomes the last good copy, then the new one replaces it (all or nothing). */
     async saveDocument(input) {
-      const document = documentRecord(input);
+      const document = documentRecord(input, validateProjectSource);
       const metadata = documentMetadata(document);
       await transact(database, ['projects', 'metadata', 'backups'], 'readwrite', (transaction, done, fail) => {
         const projects = transaction.objectStore('projects'), previous = projects.get(document.id);

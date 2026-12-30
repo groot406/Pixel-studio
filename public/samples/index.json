@@ -1,6 +1,7 @@
 [
   {
     "id": "panda",
+    "label": "Pip",
     "name": "Pip the Panda",
     "description": "Meet Pip: a tiny panda with idle, walk, and wave animations.",
     "file": "panda.pxs",
@@ -10,6 +11,7 @@
   },
   {
     "id": "red-panda",
+    "label": "Ravi",
     "name": "Ravi the Red Panda",
     "description": "A curious red panda with a striped tail, gentle idle, playful walk, and friendly wave.",
     "file": "red-panda.pxs",
@@ -19,6 +21,7 @@
   },
   {
     "id": "key",
+    "label": "Key",
     "name": "Golden Key",
     "description": "A golden dungeon key with a little extra sparkle.",
     "file": "key.pxs",
@@ -28,6 +31,7 @@
   },
   {
     "id": "campfire",
+    "label": "Fire",
     "name": "Cozy Campfire",
     "description": "A cozy looping campfire with dancing flames.",
     "file": "campfire.pxs",
@@ -37,6 +41,7 @@
   },
   {
     "id": "key-v2",
+    "label": "Parts",
     "name": "Golden Key \u00b7 reusable parts",
     "description": "PXA 2: a shared key body and reusable sparkles. Double-click a part on the canvas to edit its shared artwork.",
     "file": "key-v2.pxa",
@@ -48,6 +53,7 @@
   },
   {
     "id": "puppet",
+    "label": "Rig",
     "name": "Stick puppet \u00b7 skeleton",
     "description": "PXA 2 rig: torso, head, arms and legs joined into a skeleton with jumping-jack and wave key poses. Press J to pose it.",
     "file": "puppet.pxa",

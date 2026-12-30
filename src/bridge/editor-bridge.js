@@ -2,7 +2,8 @@
  * Live bridge between the open editor and external AI agents (MCP server → Pixel Studio Local → this tab).
  * Only active when served by Pixel Studio Local: subscribes to /api/bridge/events (SSE) and answers tool requests.
  */
-import { decodeAIProject, encodeAIProject } from '../formats/pxa.js';
+import { decodeAIProject } from '../formats/pxa.js';
+import { editorSnapshot } from './project-snapshot.js';
 import { openConnectDialog } from './connect-dialog.js';
 
 const CONSENT_MS = 25000;
@@ -58,8 +59,7 @@ async function reply(id, payload) {
 async function handle({ id, tool, args = {} }) {
   try {
     if (tool === 'get_project') {
-      const { project, animationId, frameId } = deps.getProject();
-      await reply(id, { result: { pxa: encodeAIProject(project, { version: 2 }), name: project.name, animationId, frameId } });
+      await reply(id, { result: editorSnapshot(deps.getProject(), args.scope) });
     } else if (tool === 'apply_project') {
       if (typeof args.pxa !== 'string') throw Object.assign(new Error('apply_project needs PXA text.'), { code: 'INVALID_ARGS' });
       const project = decodeAIProject(args.pxa);

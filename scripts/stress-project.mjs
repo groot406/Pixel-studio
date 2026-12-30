@@ -2,7 +2,7 @@
 import { validateProject, DEFAULT_PALETTE } from '../src/domain/project.js';
 import { attachBone } from '../src/domain/skeleton.js';
 
-/** Presets fill the 1,048,576 stored-pixel budget (or close to it) in different shapes. */
+/** Presets vary frame count and canvas size up to the 4,194,304 stored-pixel limit. */
 export const STRESS_PRESETS = {
   'big-canvas': { width: 128, height: 128, layers: 8, frames: 8 },
   'many-frames': { width: 40, height: 40, layers: 8, frames: 60 },

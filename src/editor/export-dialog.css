@@ -1,6 +1,14 @@
 /* Export dialog: image, sprite sheet and animation panels. */
 .modal.wide.export-modal { --modal-width: 900px; }
 .export-modal .export-tabs { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.pxa-export { display: grid; grid-template-columns: minmax(140px, 30%) minmax(0, 1fr); align-items: stretch; gap: 24px; }
+.pxa-thumbnail { display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; padding: 14px; border-radius: 8px; background: var(--green-soft); }
+.pxa-thumbnail canvas { width: 100%; height: 140px; object-fit: contain; }
+.pxa-options { overflow-wrap: anywhere; }
+.pxa-options .field { margin: 0; }
+.pxa-options .helper-text { font-size: 12px; }
+.pxa-text { margin-top: 18px; border-block: 1px solid var(--line); padding: 12px 0; }
+.pxa-text summary { cursor: pointer; color: var(--green); font-weight: 550; font-size: 12px; }
 .img-export { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .img-export-options .field { margin: 0 0 12px; }
 .img-export-options .form-grid { gap: 0 13px; }
@@ -25,6 +33,9 @@
 .img-export-side .modal-actions { margin-top: 14px; }
 .xp-error { color: #a3694e; }
 @media (max-width: 760px) {
+  .pxa-export { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .pxa-thumbnail canvas { height: 92px; }
+  .pxa-options .form-grid { grid-template-columns: 1fr; gap: 8px; }
   .img-export { grid-template-columns: 1fr; }
   .export-modal .export-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

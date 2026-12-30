@@ -1,7 +1,7 @@
 /** Editor hot-path benchmark on stress projects (Node, no DOM). `npm run bench [-- --json]`; run with --expose-gc for steadier memory numbers. */
 import { performance } from 'node:perf_hooks';
 import { makeStressProject, STRESS_PRESETS } from './stress-project.mjs';
-import { validateProject, compositeFrame } from '../src/domain/project.js';
+import { validateProject, commitProjectEdit, validateProjectSource, compositeFrame } from '../src/domain/project.js';
 import { commitRasterEdits } from '../src/domain/artwork.js';
 import { encodeAIProject } from '../src/formats/pxa.js';
 import { cloneProject, sameValue, pushHistory } from '../src/domain/history.js';
@@ -21,8 +21,8 @@ function strokeCommit(project, legacy = false) {
   const before = copy(project), after = copy(project);
   const cel = after.animations[0].frames[0].cels.at(-1);
   for (let i = 0; i < 40; i++) cel.pixels[i * 3] = 2;
-  commitRasterEdits(before, after);
-  const clean = validateProject(after);
+  if (legacy) commitRasterEdits(before, after);
+  const clean = legacy ? validateProject(after) : commitProjectEdit(before, after);
   return legacy ? JSON.stringify(before) !== JSON.stringify(clean) : !sameValue(before, clean);
 }
 /** Approximate heap growth (MB) of 40 one-stroke undo entries, legacy full copies or shared history. */
@@ -51,7 +51,7 @@ for (const [name, preset] of Object.entries(STRESS_PRESETS)) {
     strokeCommitLegacyMs: time(() => strokeCommit(project, true), 3),
     strokeCommitMs: time(() => strokeCommit(project), 3),
     compositeAllMs: time(() => { for (const frame of frames) compositeFrame(project, frame); }),
-    saveRecordMs: time(() => validateProject(project), 3),
+    saveRecordMs: time(() => validateProjectSource(project), 3),
     journalJsonMs: time(() => JSON.stringify(project)),
     journalKB: Math.round(json.length / 1024),
     pxaKB: Math.round(encodeAIProject(project, { version: 2 }).length / 1024),

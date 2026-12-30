@@ -8,6 +8,12 @@ description: Rig and animate Pixel Studio sprites — skeleton bones, poses, wal
 Use together with the `pixel-studio` skill (PXA 2 grammar: `reference/pxa2-format.md` in that skill, or the
 `pixel_guide` MCP tool).
 
+For an existing animation, check `project_info` and read the animation by ID with `read_project`.
+Use `frame` to inspect a pose by ID or zero-based index. In Pixel Studio Local, use
+`editor_get_project({"scope":"animation","strip":true})` to preview the current animation.
+Reinsert changes into the complete project before replacing the original. Check the first and last
+frames, the loop transition, frame durations and intentional blank frames.
+
 ## 1. Build the character from parts
 
 Animation in PXA 2 needs each moving piece to be its own **part** placed with `USE`: torso, head,

@@ -4,6 +4,10 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createLocalServer } from '../local/server.mjs';
 import { callBridge, readBridgeInfo } from '../local/bridge.mjs';
+import { createMcpHandlers } from '../local/mcp-tools.mjs';
+import { editorSnapshot } from '../src/bridge/project-snapshot.js';
+import { decodeAIProject } from '../src/formats/pxa.js';
+import { sparklePxa } from './fixtures/pxa-v2.mjs';
 
 const WORK = new URL(`./.work-bridge-${process.pid}/`, import.meta.url);
 
@@ -76,6 +80,43 @@ test('an agent call reaches the editor and the editor reply returns to the agent
   const second = await editor.next('request');
   await fetch(`${url}api/bridge/reply`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-pixel-studio-token': status.csrfToken }, body: JSON.stringify({ id: second.id, error: 'The user did not allow agent edits.', code: 'DENIED' }) });
   await assert.rejects(denied, /did not allow/);
+});
+
+test('editor_get_project scopes the active tab and filters replies from earlier Local editors', { timeout: 10000 }, async t => {
+  const { url, status, bridgeDirectory } = await start(t);
+  const editor = subscribe(url, status.csrfToken);
+  t.after(() => editor.close());
+  await editor.next('hello');
+  const mcp = createMcpHandlers({ root: WORK.pathname, bridgeDirectory });
+  const tab = { project: decodeAIProject(sparklePxa), animationId: 'idle', frameId: 'f1' };
+  const read = args => mcp.callTool('editor_get_project', args);
+  assert.equal((await read({ scope: 'frame', strip: true })).isError, true);
+  assert.equal((await read({ scope: 'other' })).isError, true);
+  for (const [args, ids, legacy] of [
+    [{ preview: false }, ['f0', 'f1', 'f2', 'f3']],
+    [{ scope: 'animation', strip: true }, ['f0', 'f1', 'f2']],
+    [{ scope: 'frame' }, ['f1']],
+    [{ scope: 'frame', preview: false }, ['f1'], true],
+  ]) {
+    const pending = read(args);
+    const { id, tool, args: sent } = await editor.next('request');
+    assert.equal(tool, 'get_project');
+    assert.equal(sent.scope, args.scope ?? 'project');
+    const result = legacy
+      ? { pxa: sparklePxa, name: tab.project.name, animationId: tab.animationId, frameId: tab.frameId }
+      : editorSnapshot(tab, sent.scope);
+    const reply = await fetch(`${url}api/bridge/reply`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-pixel-studio-token': status.csrfToken },
+      body: JSON.stringify({ id, result }),
+    });
+    assert.equal(reply.status, 200);
+    const response = await pending, [description, image] = response.content;
+    assert.ok(!response.isError, description.text);
+    const project = decodeAIProject(description.text.slice(description.text.indexOf('PXA 2\n')));
+    assert.deepEqual(project.animations.flatMap(a => a.frames.map(f => f.id)), ids);
+    if (args.scope) assert.match(description.text, /new-tab/);
+    assert.equal(image?.mimeType, args.preview === false ? undefined : 'image/png');
+  }
 });
 
 test('bridge endpoints reject wrong tokens and unknown tools', async t => {

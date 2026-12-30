@@ -5,6 +5,8 @@
  *
  *   ctx.project()                → the open project
  *   ctx.view()                   → { animationId, frameId, layerId, tool, color, selectedObject? }
+ *   ctx.selection?()             → { rect, mask? } | null (selected pixels)
+ *   ctx.revision?()              → editor document id and revision for stale-response checks
  *   ctx.commit(project, label)   → replace the open project as one undoable change
  *   ctx.select({animationId, frameId, layerId, color, tool})
  *   ctx.openProject(project)     → open in a new tab
@@ -15,49 +17,67 @@
  */
 import { validateProject } from '../../domain/project.js';
 import { PXA2_GUIDE } from '../../formats/pxa-v2.js';
+import { describeEditor, guardRequest } from './context.js';
+import { paintPixels, readPixels, TILE_SIZE } from './pixels.js';
 import {
-  findAnimation, findFrame, projectSummary, projectToPxa, lintPxa, setOutline, makeParts, setPalette,
+  findAnimation, findFrame, projectToPxa, lintPxa, setOutline, makeParts, setPalette,
   listPalettePresets, applyTemplate, TEMPLATE_IDS,
 } from '../../domain/project-ops.js';
 
+export { describeEditor };
 export const MAX_STEPS = 10;
-const MAX_INLINE_PXA = 24_000, MAX_READ_PXA = 160_000, MAX_RESULT = 6_000;
+const MAX_READ_PXA = 160_000, MAX_RESULT = 6_000;
 
 const clip = (text, max = MAX_RESULT) => (text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters)` : text);
 const layerRefs = (project, refs) => refs?.length ? refs.map(ref => (project.layers.find(l => l.id === ref || l.name.toLowerCase() === String(ref).toLowerCase()) || (() => { throw new Error(`No layer "${ref}". Layers: ${project.layers.map(l => `${l.id} ("${l.name}")`).join(', ')}.`); })()).id) : undefined;
 
-/** Merge a PXA project into the open one: animations and parts with the same id are replaced, new ones added. */
+/** Keep positions stable when replacing an existing animation or part. */
+function mergeById(previous, incoming) {
+  const entries = new Map(previous.map(item => [item.id, item]));
+  for (const item of incoming) entries.set(item.id, item);
+  return [...entries.values()];
+}
+
+/** A merge replaces the supplied animations wholesale. A focused frame read is not a complete replacement. */
 export function mergeProjects(current, incoming) {
   if (incoming.width !== current.width || incoming.height !== current.height) throw new Error(`Keep SIZE ${current.width} ${current.height} when merging (use mode "replace" to resize).`);
   if (incoming.palette.length !== current.palette.length || incoming.palette.some((c, i) => c !== current.palette[i])) throw new Error('PAL must repeat the open project\'s palette exactly when merging; use set_palette to change colours.');
-  const next = structuredClone(current);
-  const layerIds = new Set(next.layers.map(l => l.id));
-  for (const layer of incoming.layers) if (!layerIds.has(layer.id)) { next.layers.push(structuredClone(layer)); layerIds.add(layer.id); }
-  if (incoming.parts?.length) {
-    next.version = 3;
-    next.parts = next.parts || [];
-    for (const part of incoming.parts) {
-      const i = next.parts.findIndex(p => p.id === part.id);
-      if (i >= 0) next.parts[i] = structuredClone(part); else next.parts.push(structuredClone(part));
-    }
-  }
+  const missingLayer = current.layers.find(layer => !incoming.layers.some(l => l.id === layer.id));
   for (const animation of incoming.animations) {
-    const i = next.animations.findIndex(a => a.id === animation.id);
-    if (i >= 0) next.animations[i] = structuredClone(animation); else next.animations.push(structuredClone(animation));
+    const previous = current.animations.find(a => a.id === animation.id);
+    if (!previous) continue;
+    if (missingLayer) throw new Error(`Cannot update animation "${animation.id}" without its existing layer "${missingLayer.id}". Include all layers to preserve their pixels.`);
+    const ids = new Set(animation.frames.map(f => f.id));
+    const missing = previous.frames.find(f => !ids.has(f.id));
+    if (missing) throw new Error(`Cannot merge animation "${animation.id}" without its existing frame "${missing.id}". Read and include the full animation, or use paint_pixels for a local edit.`);
   }
-  const blank = new Array(next.width * next.height).fill(-1), order = new Map(next.layers.map((l, i) => [l.id, i]));
-  for (const animation of next.animations) {
-    delete animation.layerOrder;
-    for (const frame of animation.frames) {
-      const have = new Set(frame.cels.map(c => c.layerId));
-      for (const layer of next.layers) if (!have.has(layer.id)) frame.cels.push({ layerId: layer.id, pixels: [...blank] });
-      frame.cels.sort((a, b) => order.get(a.layerId) - order.get(b.layerId));
-      delete frame.layerOrder;
-    }
-  }
-  if (incoming.bones?.length) next.bones = [...(next.bones || []).filter(b => !incoming.bones.some(n => n.id === b.id)), ...structuredClone(incoming.bones)];
-  if (incoming.poses?.length) next.poses = [...(next.poses || []).filter(p => !incoming.poses.some(n => n.id === p.id)), ...structuredClone(incoming.poses)];
-  if (incoming.outline) next.outline = structuredClone(incoming.outline);
+  const next = { ...current, version: Math.max(current.version, incoming.version) };
+  const existing = new Set(current.layers.map(l => l.id));
+  next.layers = [...current.layers, ...incoming.layers.filter(l => !existing.has(l.id))];
+  if (next.version === 3) next.parts = mergeById(current.parts || [], incoming.parts || []);
+  const layerIds = next.layers.map(l => l.id);
+  // validateProject checks the total pixel budget, normalizes cel order and creates independent copies.
+  // Reuse a single blank buffer until then, even if a merge would add thousands of missing cels.
+  let blank;
+  const extend = animation => {
+    const source = incoming.animations.includes(animation) ? incoming.layers : current.layers;
+    const declared = source.map(layer => layer.id);
+    const missing = layerIds.filter(id => !declared.includes(id));
+    const order = [...(animation.layerOrder || declared), ...missing];
+    const extra = missing.map(layerId => ({ layerId, pixels: blank ??= Array(current.width * current.height).fill(-1) }));
+    return {
+      ...animation,
+      ...(animation.layerOrder || order.some((id, i) => layerIds[i] !== id) ? { layerOrder: order } : {}),
+      frames: !extra.length ? animation.frames : animation.frames.map(frame => ({
+        ...frame, cels: [...frame.cels, ...extra],
+        ...(frame.layerOrder ? { layerOrder: [...frame.layerOrder, ...missing] } : {}),
+      })),
+    };
+  };
+  next.animations = mergeById(current.animations, incoming.animations).map(extend);
+  if (incoming.bones?.length) next.bones = [...(current.bones || []).filter(b => !incoming.bones.some(n => n.id === b.id)), ...incoming.bones];
+  if (incoming.poses?.length) next.poses = [...(current.poses || []).filter(p => !incoming.poses.some(n => n.id === p.id)), ...incoming.poses];
+  if (incoming.outline) next.outline = incoming.outline;
   return validateProject(next);
 }
 
@@ -73,20 +93,31 @@ const warn = warnings => (warnings?.length ? ` Warnings: ${warnings.join(' ')}` 
 
 /** Tool definitions. `args` documents the JSON arguments for the prompt. run() returns a short text result. */
 export const TOOLS = [
-  { name: 'read_pxa', args: '{ animation?: id|name|index }', description: 'The open project as PXA 2 text (optionally one animation). Read before editing pixels you have not seen.',
+  { name: 'read_pxa', args: '{ animation?: id|name|index, frame?: id|index }', description: 'Read complete PXA 2, one animation, or just one frame with its parts (defaults to current animation when frame is given). Never write back a single frame with write_pxa, which replaces animations.',
     run: (ctx, a) => {
-      const text = projectToPxa(ctx.project(), { animation: a.animation });
-      if (text.length > MAX_READ_PXA) throw new Error(`The project is ${text.length} characters of PXA; read one animation at a time.`);
+      const animation = a.animation ?? (a.frame !== undefined ? ctx.view().animationId : undefined);
+      const text = projectToPxa(ctx.project(), { animation, frame: a.frame });
+      if (text.length > MAX_READ_PXA) throw new Error('Too much PXA. Read just one frame or use read_pixels for a small area.');
       return text;
     } },
+  { name: 'read_pixels', args: '{ animation?: id|name|index, frame?: id|index, layer?: id, x, y, width, height }',
+    description: `Read up to ${TILE_SIZE} × ${TILE_SIZE} pixels of one layer, default current. Returns top-to-bottom PXA runs. The optional selectedMask uses 1 for selected pixels.`,
+    run: (ctx, a) => {
+      const p = ctx.project(), v = ctx.view(), anim = findAnimation(p, a.animation ?? v.animationId);
+      const frame = findFrame(anim, a.frame ?? (anim.id === v.animationId ? v.frameId : undefined)), layer = a.layer ?? v.layerId;
+      const selection = frame.id === v.frameId && layer === v.layerId ? ctx.selection?.() : null;
+      return JSON.stringify(readPixels(p, frame, layer, a, selection));
+    } },
+  { name: 'paint_pixels', args: '{ frame: id, layer: id, spans: [{ x, y, pixels: string }] }', changes: true,
+    description: `Paint up to ${TILE_SIZE ** 2} pixels (1–256 PXA runs at absolute x,y) on the active frame and layer only, inside any pixel selection. Local overrides preserve shared parts. Read unseen areas with read_pixels first.`,
+    run: paintPixels },
   { name: 'write_pxa', args: '{ pxa: string, mode?: "merge"|"replace", label?: string }', changes: true,
-    description: 'Apply a complete PXA 2 document. mode "merge" (default) keeps the open project and adds or replaces the document\'s animations, parts, new layers and bones by id (same SIZE and PAL required); "replace" replaces the whole project (keep ids you are not changing). The document is validated first; errors come back with the line.',
+    description: 'Apply a complete PXA 2 document. Default "merge" adds new layers and adds or updates animations, parts and bones by ID. Keep SIZE, PAL and every existing layer and frame ID within each updated animation. Use "replace" only for intentional whole-project replacement. Errors come back with the line.',
     run: (ctx, a) => {
       const lint = readPxa(a.pxa), mode = a.mode === 'replace' ? 'replace' : 'merge';
       const next = mode === 'replace' ? lint.project : mergeProjects(ctx.project(), lint.project);
       ctx.commit(next, a.label || 'Assistant edit');
-      const s = projectSummary(next);
-      return `Applied (${mode}). Now ${s.animations.length} animation(s): ${s.animations.map(x => `${x.id} ${x.frames}f`).join(', ')}; ${s.parts.length} part(s); ${s.bones.length} bone(s).${warn(lint.warnings)}`;
+      return `Applied (${mode}). Now ${next.animations.length} animation(s): ${next.animations.map(x => `${x.id} ${x.frames.length}f`).join(', ')}; ${next.parts?.length || 0} part(s); ${next.bones?.length || 0} bone(s).${warn(lint.warnings)}`;
     } },
   { name: 'new_tab', args: '{ pxa: string }', description: 'Open a complete PXA 2 document as a new project tab (for brand-new artwork; leaves the open project alone).',
     run: (ctx, a) => { const lint = readPxa(a.pxa); ctx.openProject(lint.project); return `Opened "${lint.project.name}" in a new tab; it is now the open project.${warn(lint.warnings)}`; } },
@@ -171,19 +202,6 @@ export const TOOLS = [
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
 
-/** The context block that describes the open project and editor state for this step. */
-export function describeEditor(ctx) {
-  const p = ctx.project(), v = ctx.view(), s = projectSummary(p);
-  const anim = p.animations.find(a => a.id === v.animationId) || p.animations[0];
-  const frameIndex = Math.max(0, anim.frames.findIndex(f => f.id === v.frameId));
-  const pxa = projectToPxa(p);
-  return [
-    `PROJECT ${JSON.stringify({ ...s, palette: s.palette.map((c, i) => `${i}:${c}`) })}`,
-    `EDITOR ${JSON.stringify({ animation: anim.id, frameIndex, frameId: anim.frames[frameIndex].id, layer: v.layerId, colorIndex: v.color, tool: v.tool, ...(v.selectedObject ? { selectedObject: v.selectedObject } : {}) })}`,
-    pxa.length <= MAX_INLINE_PXA ? `OPEN PROJECT AS PXA 2:\n${pxa}` : `The project is too large to include (${pxa.length} characters of PXA); call read_pxa for one animation at a time.`,
-  ].join('\n');
-}
-
 const RULES = `HOW TO REPLY
 Reply with exactly one JSON object and nothing else:
 {"message": "short text for the user (plain text, may use - bullets)", "actions": [{"tool": "name", "args": {…}}], "done": true|false}
@@ -191,7 +209,7 @@ Reply with exactly one JSON object and nothing else:
 - To change the project, request actions. They run in order; each change is one undo step for the user.
 - done:false means "run my actions and show me the results, I will continue". Use it when you need results, want to check your work with look, or have more steps. done:true (or no actions) ends your turn after the actions run.
 - At most 6 actions per reply. If an action fails, the error comes back; fix the cause and retry, or explain.
-- Prefer the dedicated tools (make_parts, animate, outline, set_palette, edit_animation) over rewriting PXA. For new or changed artwork, write PXA 2 with write_pxa (mode "merge" to add/replace animations or parts, "replace" for the whole project) or new_tab for a separate new piece.
+- Prefer the dedicated tools (paint_pixels, make_parts, animate, outline, set_palette, edit_animation) over rewriting PXA. Always use paint_pixels for a selection or local touch-up. Only use write_pxa for complete animations (mode "merge") or a whole project ("replace"). Use new_tab for a separate new piece.
 - Animation that moves body parts needs parts and bones: draw each moving piece as a PART placed with USE and joined with BONE lines, or call make_parts on drawn layers, then animate. Keep frames consistent (same palette, same proportions); avoid baked outer outlines on moving parts and use the live outline instead.
 - After making or changing artwork, call look (done:false) to check it, then fix obvious problems before finishing.
 - Never invent results; describe what the tools actually reported. Keep the final message short: what changed and what the user can do next.`;
@@ -208,7 +226,14 @@ function commandsBlock(ctx) {
  */
 export function buildPrompt(ctx, { history = [], steps = [] } = {}) {
   const convo = history.slice(-16).map(m => `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${clip(m.text, 4000)}`).join('\n');
-  const work = steps.map((s, i) => `STEP ${i + 1}: you replied ${clip(JSON.stringify(s.reply), 30_000)}\nRESULTS:\n${s.results.map(r => `[${r.tool}] ${r.ok ? 'ok' : 'ERROR'}: ${clip(r.text, r.tool === 'read_pxa' && r.ok ? MAX_READ_PXA : MAX_RESULT)}`).join('\n') || '(no actions)'}`).join('\n\n');
+  const work = steps.map((s, i) => {
+    const latest = i === steps.length - 1;
+    const results = s.results.map(r => {
+      const limit = r.tool === 'read_pxa' ? MAX_READ_PXA : r.tool === 'read_pixels' ? 12_000 : MAX_RESULT;
+      return `[${r.tool}] ${r.ok ? 'ok' : 'ERROR'}: ${clip(r.text, latest ? limit : 500)}`;
+    });
+    return `STEP ${i + 1}: you replied ${clip(JSON.stringify(s.reply), latest ? 30_000 : 1000)}\nRESULTS:\n${clip(results.join('\n') || '(no actions)', MAX_READ_PXA + MAX_RESULT)}`;
+  }).join('\n\n');
   return [
     'PXACHAT 1',
     'You are the assistant inside Pixel Studio, a pixel-art and sprite-animation editor. The user is looking at the open project in the editor and chatting with you in a side panel.',
@@ -265,14 +290,19 @@ export async function runTurn({ ctx, ask, history, signal, onEvent = () => {}, m
   for (let step = 0; step < maxSteps; step += 1) {
     stopped();
     onEvent({ type: 'thinking', step });
+    const check = guardRequest(ctx);
     const reply = parseReply(await ask(buildPrompt(ctx, { history, steps }), images.slice(-2), signal));
+    stopped();
+    check();
     if (reply.message) messages.push(reply.message);
     onEvent({ type: 'reply', reply });
     const results = [];
     images = [];
     for (const action of reply.actions) {
       stopped();
+      const checkRead = action.tool === 'look' && guardRequest(ctx);
       const result = await runTool(ctx, action);
+      if (checkRead) checkRead();
       if (result.ok && result.changed) changes += action.tool === 'undo' ? -Math.max(1, Math.round(action.args?.steps || 1)) : 1;
       if (result.image) images.push(result.image);
       results.push(result);

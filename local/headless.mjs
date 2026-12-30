@@ -7,8 +7,10 @@ import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { dirname, extname, basename, join } from 'node:path';
 import { blankProject, validateProject, paletteFromRgba, mapRgbaToPalette, compositeFrame, MAX_COLORS } from '../src/domain/project.js';
 import { pixelize, detectGrid } from '../src/domain/pixelize.js';
-import { encodeAIProject, decodeAIProject } from '../src/formats/pxa.js';
-import { encodePixelProject, decodePixelProject } from '../src/formats/pxs.js';
+import { encodeAIProject } from '../src/formats/pxa.js';
+import { encodePixelProject } from '../src/formats/pxs.js';
+import { decodeProjectBytes } from '../src/formats/project-file.js';
+export { decodeProjectBytes };
 import { buildExport } from '../src/formats/export-bundle.js';
 import { decodePng } from './png-decode.mjs';
 import { findAnimation, findFrame, readPalette, renderPngBytes } from '../src/domain/project-ops.js';
@@ -27,18 +29,6 @@ export function formatOf(path) {
   throw new Error(`Unsupported project file type "${ext || basename(String(path))}". Use .pxa (PXA text), .pxs (binary) or .pixel.json.`);
 }
 
-/** Decode project bytes of any supported format; the format is sniffed from the content. */
-export async function decodeProjectBytes(bytes) {
-  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  if ([80, 88, 83, 84].every((v, i) => data[i] === v)) return { project: await decodePixelProject(data), format: 'pxs' };
-  const text = new TextDecoder().decode(data);
-  const first = text.split(/\r?\n/).map(line => line.trim()).find(line => line && !line.startsWith('#')) || '';
-  if (/^PXA\s/.test(first)) return { project: decodeAIProject(text), format: 'pxa' };
-  let json;
-  try { json = JSON.parse(text); } catch { throw new Error('This file is not a Pixel Studio project (.pxa text, .pxs binary or .pixel.json).'); }
-  return { project: validateProject(json), format: 'json' };
-}
-
 export async function loadProject(path) {
   if (formatOf(path) === 'png') return { project: (await imageToProject(await readFile(path), { name: basename(path, '.png') })).project, format: 'png' };
   return decodeProjectBytes(await readFile(path));
@@ -46,10 +36,9 @@ export async function loadProject(path) {
 
 /** Encode a project for `format` ('pxa' writes PXA 2 unless pxaVersion 1 is requested). */
 export async function encodeProject(project, format, { pxaVersion = 2 } = {}) {
-  const clean = validateProject(project);
-  if (format === 'pxa') return Buffer.from(encodeAIProject(clean, { version: pxaVersion }), 'utf8');
-  if (format === 'pxs') return Buffer.from(await encodePixelProject(clean));
-  if (format === 'json') return Buffer.from(`${JSON.stringify(clean)}\n`, 'utf8');
+  if (format === 'pxa') return Buffer.from(encodeAIProject(project, { version: pxaVersion }), 'utf8');
+  if (format === 'pxs') return Buffer.from(await encodePixelProject(project));
+  if (format === 'json') return Buffer.from(`${JSON.stringify(validateProject(project))}\n`, 'utf8');
   throw new Error(`Cannot save a project as ${format}.`);
 }
 

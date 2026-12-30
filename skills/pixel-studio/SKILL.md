@@ -12,7 +12,7 @@ writing PXA.
 
 ## Tools
 
-Prefer the **Pixel Studio MCP tools** when they are available (`pixel_guide`, `create_project`, `read_project`,
+Prefer the **Pixel Studio MCP tools** when they are available (`pixel_guide`, `create_project`, `project_info`, `read_project`,
 `validate_pxa`, `write_project`, `render_png`, `image_to_pixels`, `make_parts`, `outline`, `apply_template`, `set_palette`, `export`,
 and the live `editor_*` tools). If `set_workspace` is listed (the Pixel Studio plugin in Codex, whose server starts
 outside your project), call it first with the absolute path of your working directory so files land in the project.
@@ -29,6 +29,21 @@ pixelstudio export sprite.pxa --sheet -o sheet.png   # or --gif -o anim.gif
 ```
 
 (`pixelstudio` is `node <checkout>/local/cli.mjs` when it is not installed globally.)
+
+## Existing projects
+
+Start with `project_info` for the file's canvas, palette, animations and timing. For a large project,
+read only the relevant artwork first. For example, `read_project({"path":"hero.pxa","animation":"walk","frame":3})`
+returns the fourth frame of Walk, with its referenced parts. Frame indices start at zero. Omit `frame` for
+the whole animation or both filters for the complete file.
+
+For Pixel Studio Local, `editor_get_project({"scope":"frame"})` reads the active frame. Use
+`"animation"` for the active animation or omit `scope` for the whole tab. Set `preview: false` for text only.
+GitHub Pages works with downloaded files. The live connection requires Pixel Studio Local.
+
+**Keep partial reads separate.** Save a frame or animation to a fresh path with `overwrite: false`, or open
+it with `editor_apply_project` in `"new-tab"` mode. Before replacing a file or tab, merge edits into the
+complete project and validate it. Preserve other animations, parts, layer order, timing and deliberate blanks.
 
 ## Workflow
 

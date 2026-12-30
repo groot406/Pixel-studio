@@ -1,6 +1,6 @@
 /** Retained pixel artwork. Source is authoritative; pixels are derived editing buffers. */
 import { MAX_SIZE, MAX_TOTAL_PIXELS, PIVOT_MIN, PIVOT_MAX } from './limits.js';
-import { linePoints, rectanglePoints, ellipsePoints, instancePixel, instanceBox, instanceImage, resamples, smoothSampling, TRANSFORM_NAMES, SAMPLING_MODES, DEFAULT_PERSPECTIVE } from './geometry.js';
+import { linePoints, ellipsePoints, canvasToPartPoint, instancePixel, instanceBox, instanceImage, resamples, smoothSampling, TRANSFORM_NAMES, SAMPLING_MODES, DEFAULT_PERSPECTIVE } from './geometry.js';
 import { paletteBlend } from './antialias.js';
 import { ROTSPRITE_SCALE } from './rotsprite.js';
 import { sameValue } from './history.js';
@@ -165,6 +165,27 @@ export function validateSource(source, width, height, paletteLength, parts, budg
   return { ops, overrides };
 }
 
+/** With only a flip or quarter turn, adjacent canvas pixels are a constant stride apart in the part. */
+function drawGridInstance(pixels, width, height, op, part) {
+  const box = instanceBox(op, part);
+  const left = Math.max(0, box.x), top = Math.max(0, box.y);
+  const right = Math.min(width, box.x + box.width), bottom = Math.min(height, box.y + box.height);
+  if (left >= right || top >= bottom) return;
+  const index = (x, y) => {
+    const local = canvasToPartPoint(op, part, { x, y });
+    return local.y * part.width + local.x;
+  };
+  let start = index(left, top);
+  const step = index(left + 1, top) - start, row = index(left, top + 1) - start;
+  for (let y = top; y < bottom; y++, start += row) {
+    let src = start, dest = y * width + left;
+    for (let x = left; x < right; x++, src += step, dest++) {
+      const color = part.pixels[src];
+      if (color >= 0) pixels[dest] = color;
+    }
+  }
+}
+
 export function renderOperations(ops, width, height, partImages = new Map()) {
   const pixels = Array(width * height).fill(-1);
   for (const op of ops) {
@@ -186,14 +207,23 @@ export function renderOperations(ops, width, height, partImages = new Map()) {
         }
         continue;
       }
+      if (!op.angle) {
+        drawGridInstance(pixels, width, height, op, part);
+        continue;
+      }
       const box = instanceBox(op, part);
       for (let y = Math.max(0, box.y); y < Math.min(height, box.y + box.height); y++) for (let x = Math.max(0, box.x); x < Math.min(width, box.x + box.width); x++) {
         const color = instancePixel(op, part, { x, y });
         if (color >= 0) pixels[y * width + x] = color;
       }
+    } else if (op.type === 'rect') {
+      const left = Math.max(0, op.x), right = Math.min(width, op.x + op.width);
+      if (left < right) for (let y = Math.max(0, op.y); y < Math.min(height, op.y + op.height); y++) {
+        pixels.fill(op.color, y * width + left, y * width + right);
+      }
     } else {
       const points = op.type === 'line' ? linePoints(op.x, op.y, op.x2, op.y2)
-        : (op.type === 'rect' ? rectanglePoints : ellipsePoints)(op.x, op.y, op.x + op.width - 1, op.y + op.height - 1, true, width, height);
+        : ellipsePoints(op.x, op.y, op.x + op.width - 1, op.y + op.height - 1, true, width, height);
       for (const p of points) pixels[p.y * width + p.x] = op.color;
     }
   }
@@ -250,27 +280,37 @@ export function translatePixels(pixels, width, height, dx, dy) {
 /** Commit an editing buffer to a retained cel without mutating its shared parts. */
 export function writeCelPixels(cel, pixels, width) {
   if (cel.source) {
-    const overrides = new Map();
-    for (const op of cel.source.overrides) op.values.forEach((v, i) => overrides.set(op.y * width + op.x + i, v));
-    pixels.forEach((v, i) => { if (v !== cel.pixels[i]) overrides.set(i, v); });
-    cel.source = { ops: cloneArtwork(cel.source.ops), overrides: pixelSpans(pixels.map((v, i) => overrides.has(i) ? overrides.get(i) : v), width, i => overrides.has(i)) };
+    const mask = new Uint8Array(pixels.length);
+    for (const op of cel.source.overrides) {
+      const start = op.y * width + op.x;
+      mask.fill(1, start, start + op.values.length);
+    }
+    const overrides = pixelSpans(pixels, width, (i, value) => mask[i] || value !== cel.pixels[i]);
+    cel.source = { ops: cloneArtwork(cel.source.ops), overrides };
   }
   cel.pixels = [...pixels];
 }
 
-/** Editor transaction boundary: legacy tools use draft buffers; only differences become overrides. */
+/**
+ * Legacy tools paint into draft buffers. Turn differences into overrides. When a cel's only
+ * changes were these pixel writes, the buffer already is the rendered result of its new source.
+ */
 export function commitRasterEdits(before, after) {
-  if (after.version !== 3 || !sameValue(before.parts, after.parts)) return;
+  const current = new WeakSet();
+  if (after.version !== 3 || !sameValue(before.parts, after.parts)) return current;
+  const samePalette = sameValue(before.palette, after.palette);
   const frames = new Map(before.animations.flatMap(a => a.frames).map(f => [f.id, f]));
   for (const animation of after.animations) for (const frame of animation.frames) for (const cel of frame.cels) {
     if (!cel.source) continue;
     if (before.width !== after.width || before.height !== after.height) { delete cel.source; continue; }
     const old = frames.get(frame.id)?.cels.find(c => c.layerId === cel.layerId);
     if (!old?.source || !sameValue(old.source, cel.source)) continue;
-    if (cel.pixels.some((v, i) => v !== old.pixels[i])) {
-      const next = [...cel.pixels];
+    if (!sameValue(cel.pixels, old.pixels)) {
+      const next = cel.pixels;
       cel.pixels = old.pixels;
       writeCelPixels(cel, next, after.width);
     }
+    if (samePalette && cel.pixels.length === after.width * after.height) current.add(cel);
   }
+  return current;
 }
